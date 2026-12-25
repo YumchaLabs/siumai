@@ -57,7 +57,9 @@ pub(crate) fn profile(
     }
     .with_annotation_resolver(resolver)
     .with_encoding_rules(MessagesEncodingRules::native())
-    .with_request_policy(Arc::new(AnthropicRequestPolicy))
+    .with_request_policy(Arc::new(AnthropicRequestPolicy::with_explicit_betas(
+        beta_features,
+    )))
     .with_request_projection(Arc::new(AnthropicRequestProjection));
 
     for feature in beta_features {
@@ -102,7 +104,8 @@ fn verified_profile(
         ProtocolContractId::new("anthropic-model-retirements-2026-12")?,
     );
     let mut models = current_models()
-        .into_iter()
+        .iter()
+        .copied()
         .chain([
             CLAUDE_FABLE_5_1,
             CLAUDE_FABLE_5,

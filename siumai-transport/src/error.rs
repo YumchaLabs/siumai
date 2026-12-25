@@ -78,6 +78,8 @@ pub enum TransportConfigError {
     ZeroTimeout { name: &'static str },
     #[error("transport timeout `{name}` is too large for this platform")]
     TimeoutTooLarge { name: &'static str },
+    #[error("default transport headers exceed configured transport limits")]
+    DefaultHeadersInvalid,
 }
 
 /// Bounded, provider-neutral failures produced by the experimental provider

@@ -7,6 +7,7 @@ pub use siumai_providers_compat::moonshotai::{
     MoonshotLanguageModel, MoonshotProvider, MoonshotProviderBuilder,
 };
 
+/// Known Moonshot AI Kimi model identifier constants and catalog metadata.
 pub mod models {
     pub use siumai_providers_compat::moonshotai::{
         API_OVERVIEW_SOURCE, CHAT, KIMI_K2_5, KIMI_K2_6, KIMI_K2_7_CODE, KIMI_K2_7_CODE_HIGHSPEED,
@@ -15,6 +16,7 @@ pub mod models {
     };
 }
 
+/// Typed Moonshot AI Kimi request, thinking, prediction, and prompt-cache options.
 pub mod options {
     pub use siumai_providers_compat::moonshotai::{
         KimiLanguageOptions, KimiPrediction, KimiPredictionContent, KimiPredictionPart,

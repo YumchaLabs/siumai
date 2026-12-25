@@ -12,7 +12,8 @@ use siumai_runtime::tool::{
     ApprovalRequest, ToolConcurrency, ToolEffect, ToolExecutionError,
 };
 use siumai_runtime::{
-    Agent, IndeterminateEffect, Output, RunOutcome, RunStopReason, StopWhen, Tool, generate_text,
+    Agent, IndeterminateEffect, InvalidArgumentsPolicy, Output, RunOutcome, RunStopReason,
+    StopWhen, Tool, ToolOutcomeAction, ToolOutcomePolicy, generate_text,
 };
 use tokio::sync::Notify;
 
@@ -84,9 +85,30 @@ async fn agent_tools_validate_a_prompt_and_can_freeze_the_delegation_for_approva
         json!({"prompt": 42}),
         json!({"prompt": "ok", "extra": true}),
     ] {
+        // Default v0.13.0 policy yields a recoverable ExecutionFailed outcome without running the child.
+        let outcome = generate_text(parent_model(invalid.clone()))
+            .prompt("delegate")
+            .tool(tool.clone())
+            .tool_outcome_policy(
+                ToolOutcomePolicy::default().with_execution_failed(ToolOutcomeAction::Stop),
+            )
+            .await
+            .unwrap();
+        let RunOutcome::Stopped(stopped) = outcome else {
+            panic!("stop_on_failure should halt after invalid delegated tool arguments");
+        };
+        assert!(matches!(
+            stopped.report.steps()[0].tool_results()[0].outcome,
+            ToolOutcome::ExecutionFailed { .. }
+        ));
+
+        // Explicit Fatal policy fails the run with ErrorKind::Tool.
         let error = generate_text(parent_model(invalid))
             .prompt("delegate")
             .tool(tool.clone())
+            .tool_outcome_policy(
+                ToolOutcomePolicy::default().with_invalid_arguments(InvalidArgumentsPolicy::Fatal),
+            )
             .await
             .unwrap_err();
         assert_eq!(error.kind(), ErrorKind::Tool);

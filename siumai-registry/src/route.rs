@@ -4,13 +4,15 @@ use std::sync::Arc;
 
 use async_trait::async_trait;
 use siumai_core::{
-    CallOptions, EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Error,
-    FallbackPlan, ImageEditModel, ImageEditRequest, ImageLimits, ImageModel, ImageRequest,
-    ImageResponse, LanguageModel, LanguageRequest, LanguageResponse, LanguageStream, MaskSemantics,
-    Model, ModelDescriptor, ModelLookupError, RerankLimits, RerankModel, RerankRequest,
-    RerankResponse, RouteId, SpeechLimits, SpeechModel, SpeechRequest, SpeechResponse,
-    TranscriptionLimits, TranscriptionModel, TranscriptionRequest, TranscriptionResponse,
-    VideoJobId, VideoJobStatus, VideoModel, VideoRequest,
+    AudioChunkStream, CallOptions, EmbeddingLimits, EmbeddingModel, EmbeddingRequest,
+    EmbeddingResponse, Error, FallbackPlan, ImageEditModel, ImageEditRequest, ImageLimits,
+    ImageModel, ImageRequest, ImageResponse, LanguageModel, LanguageRequest, LanguageResponse,
+    LanguageStream, MaskSemantics, Model, ModelDescriptor, ModelLookupError, RerankLimits,
+    RerankModel, RerankRequest, RerankResponse, RouteId, SpeechLimits, SpeechModel, SpeechRequest,
+    SpeechResponse, SpeechStream, StreamingSpeechModel, StreamingTranscriptionModel,
+    StreamingTranscriptionRequest, TranscriptionLimits, TranscriptionModel, TranscriptionRequest,
+    TranscriptionResponse, TranscriptionStream, VideoJobId, VideoJobStatus, VideoModel,
+    VideoRequest,
 };
 
 /// Route identity available while one model handle is resolved.
@@ -123,11 +125,28 @@ pub(crate) fn with_speech_route(
     Arc::new(RouteSpeechModel::new(model, context.route.clone()))
 }
 
+pub(crate) fn with_streaming_speech_route(
+    context: &RegistryModelContext,
+    model: Arc<dyn StreamingSpeechModel>,
+) -> Arc<dyn StreamingSpeechModel> {
+    Arc::new(RouteStreamingSpeechModel::new(model, context.route.clone()))
+}
+
 pub(crate) fn with_transcription_route(
     context: &RegistryModelContext,
     model: Arc<dyn TranscriptionModel>,
 ) -> Arc<dyn TranscriptionModel> {
     Arc::new(RouteTranscriptionModel::new(model, context.route.clone()))
+}
+
+pub(crate) fn with_streaming_transcription_route(
+    context: &RegistryModelContext,
+    model: Arc<dyn StreamingTranscriptionModel>,
+) -> Arc<dyn StreamingTranscriptionModel> {
+    Arc::new(RouteStreamingTranscriptionModel::new(
+        model,
+        context.route.clone(),
+    ))
 }
 
 pub(crate) fn with_video_route(
@@ -361,6 +380,14 @@ route_model_wrapper!(
     synthesize
 );
 route_model_wrapper!(
+    RouteStreamingSpeechModel,
+    StreamingSpeechModel,
+    SpeechLimits,
+    SpeechRequest,
+    SpeechStream,
+    stream_speech
+);
+route_model_wrapper!(
     RouteTranscriptionModel,
     TranscriptionModel,
     TranscriptionLimits,
@@ -368,6 +395,48 @@ route_model_wrapper!(
     TranscriptionResponse,
     transcribe
 );
+
+struct RouteStreamingTranscriptionModel {
+    inner: Arc<dyn StreamingTranscriptionModel>,
+    route: RouteId,
+}
+
+impl RouteStreamingTranscriptionModel {
+    fn new(inner: Arc<dyn StreamingTranscriptionModel>, route: RouteId) -> Self {
+        let route = effective_route(inner.as_ref(), route);
+        Self { inner, route }
+    }
+}
+
+impl Model for RouteStreamingTranscriptionModel {
+    fn descriptor(&self) -> &ModelDescriptor {
+        self.inner.descriptor()
+    }
+
+    fn route_id(&self) -> Option<&RouteId> {
+        Some(&self.route)
+    }
+}
+
+#[async_trait]
+impl StreamingTranscriptionModel for RouteStreamingTranscriptionModel {
+    async fn stream_transcribe(
+        &self,
+        request: StreamingTranscriptionRequest,
+        audio: AudioChunkStream,
+        options: CallOptions,
+    ) -> Result<TranscriptionStream, Error> {
+        let options = resolve_options(options, &self.route)?;
+        self.inner
+            .stream_transcribe(
+                request,
+                audio,
+                options.with_selected_route_context(self.route.clone()),
+            )
+            .await
+            .map_err(|error| ensure_error_route(error, &self.route))
+    }
+}
 
 struct RouteImageEditModel {
     inner: Arc<dyn ImageEditModel>,

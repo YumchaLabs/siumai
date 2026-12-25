@@ -176,7 +176,9 @@ impl MessagesSseEncoder {
             )),
             _ => {
                 let waiting = self.started_usage.is_none();
+                let omitted = self.is_omitted_cross_protocol_event(event);
                 if waiting
+                    && !omitted
                     && self.events_before_start == MAX_EVENTS_BEFORE_START
                     && !matches!(event, LanguageStreamEvent::Usage(_))
                 {
@@ -185,7 +187,7 @@ impl MessagesSseEncoder {
                     ));
                 }
                 let frames = self.incremental(event)?;
-                if waiting {
+                if waiting && !omitted && self.started_usage.is_none() {
                     self.events_before_start =
                         (self.events_before_start + 1).min(MAX_EVENTS_BEFORE_START);
                 }
@@ -236,6 +238,11 @@ impl MessagesSseEncoder {
                 MessagesProjectionMode::Strict => Err(unsigned_reasoning()),
                 MessagesProjectionMode::CrossProtocol => Ok(Vec::new()),
             },
+            LanguageStreamEvent::Citation(_)
+                if self.mode == MessagesProjectionMode::CrossProtocol =>
+            {
+                Ok(Vec::new())
+            }
             LanguageStreamEvent::ProviderOpaque(item) if is_foreign_opaque(item) => {
                 self.saw_unrecognized_foreign_opaque |= self.mode == MessagesProjectionMode::Strict
                     && !is_known_foreign_replay_envelope(item);
@@ -407,6 +414,22 @@ impl MessagesSseEncoder {
         result
     }
 
+    fn is_omitted_cross_protocol_event(&self, event: &LanguageStreamEvent) -> bool {
+        self.mode == MessagesProjectionMode::CrossProtocol
+            && matches!(
+                event,
+                LanguageStreamEvent::ReasoningStart { .. }
+                    | LanguageStreamEvent::ReasoningDelta { .. }
+                    | LanguageStreamEvent::ReasoningEnd { .. }
+                    | LanguageStreamEvent::Citation(_)
+            )
+            || matches!(
+                event,
+                LanguageStreamEvent::ProviderOpaque(item)
+                    if self.mode == MessagesProjectionMode::CrossProtocol && is_foreign_opaque(item)
+            )
+    }
+
     fn is_open(&self, index: usize) -> bool {
         self.open && self.next_block == index
     }
@@ -417,20 +440,37 @@ impl MessagesSseEncoder {
         let mut batch = FrameBatch::new();
         let mut started_usage = self.started_usage;
         if started_usage.is_none() {
-            let (Some((id, Some(model))), Some(input_tokens), Some(output_tokens)) =
-                (&self.identity, usage.input_tokens(), usage.output)
-            else {
+            let Some((id, Some(model))) = &self.identity else {
                 return Ok(Vec::new());
             };
-            if usage.validate_scope(input_tokens).is_err() {
+            let exact_start = usage
+                .input_tokens()
+                .zip(usage.output)
+                .filter(|(input_tokens, _)| usage.validate_scope(*input_tokens).is_ok());
+            if let Some((input_tokens, output_tokens)) = exact_start {
+                batch.push(message_start(
+                    &response_id(id.as_deref())?,
+                    model,
+                    usage.value_with_counts(input_tokens, output_tokens),
+                )?)?;
+                started_usage = Some(usage);
+            } else if self.mode == MessagesProjectionMode::CrossProtocol && !self.blocks.is_empty()
+            {
+                let placeholder = UsageProjection {
+                    input: Some(0),
+                    uncached_input: Some(0),
+                    output: Some(0),
+                    ..UsageProjection::default()
+                };
+                batch.push(message_start(
+                    &response_id(id.as_deref())?,
+                    model,
+                    placeholder.value_with_counts(0, 0),
+                )?)?;
+                started_usage = Some(placeholder);
+            } else {
                 return Ok(Vec::new());
             }
-            batch.push(message_start(
-                &response_id(id.as_deref())?,
-                model,
-                usage.value_with_counts(input_tokens, output_tokens),
-            )?)?;
-            started_usage = Some(usage);
         }
         let mut next = self.next_block;
         let mut open = self.open;
@@ -803,7 +843,9 @@ impl<'a> ResponseContent<'a> {
         let allows_foreign_opaque =
             cross_protocol || has_streamed_stop_text || has_canonical_output(response.content());
         let parts = response.content().iter().filter(|part| match part {
-            ContentPart::Reasoning { .. } => !cross_protocol,
+            ContentPart::Reasoning { .. } | ContentPart::Citation(_) | ContentPart::Media(_) => {
+                !cross_protocol
+            }
             ContentPart::ProviderOpaque(item) => {
                 !(is_foreign_opaque(item)
                     && (allows_foreign_opaque || is_known_foreign_replay_envelope(item)))
@@ -964,16 +1006,6 @@ struct UsageProjection {
 
 impl UsageProjection {
     fn read(usage: &Usage) -> Result<Self, Error> {
-        if usage
-            .provider
-            .get(PROTOCOL_ID)
-            .and_then(|details| details.get("iterations"))
-            .is_some_and(|iterations| !iterations.as_array().is_some_and(Vec::is_empty))
-        {
-            return Err(protocol(
-                "Anthropic Messages projection cannot represent usage iterations",
-            ));
-        }
         Ok(Self {
             input: usage.input_tokens_opt(),
             uncached_input: usage.no_cache_input_tokens().value(),

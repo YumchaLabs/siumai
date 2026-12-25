@@ -1,3 +1,6 @@
+use std::collections::BTreeSet;
+use std::sync::Arc;
+
 use siumai_compat_core::anthropic_compatible::{
     MessagesCallOptions, MessagesRequestPolicy, MessagesRequestRequirements,
 };
@@ -6,8 +9,8 @@ use siumai_core::{
 };
 use siumai_protocol_anthropic::messages::{
     AnthropicTool, ContextManagementEdit, InferenceSpeed, MessagesAnnotationResolver,
-    OPAQUE_CONTENT_BLOCK_KIND, OutputEffort, PROTOCOL_ID, ServerFallbacks, ThinkingConfig,
-    ThinkingDisplay, resolve_effective_reasoning,
+    OPAQUE_CONTENT_BLOCK_KIND, OutputEffort, PROTOCOL_ID, ServerFallbacks, ThinkingBlockBinding,
+    ThinkingConfig, ThinkingDisplay, ToolCaller, resolve_effective_reasoning,
 };
 
 use crate::annotations::{
@@ -22,7 +25,9 @@ pub(crate) const CONTEXT_MANAGEMENT_BETA: &str = "context-management-2025-06-27"
 pub(crate) const COMPACTION_BETA: &str = "compact-2026-01-12";
 const SKILLS_BETA: &str = "skills-2025-10-02";
 const ADVISOR_TOOL_BETA: &str = "advisor-tool-2026-03-01";
-const MCP_CLIENT_BETA: &str = "mcp-client-2025-11-20";
+pub(crate) const MCP_CLIENT_BETA: &str = "mcp-client-2025-11-20";
+pub(crate) const MCP_CLIENT_BETA_PREFIX: &str = "mcp-client-";
+pub(crate) const ADVANCED_TOOL_USE_BETA: &str = "advanced-tool-use-2025-11-20";
 pub(crate) const COMPUTER_USE_BETA: &str = "computer-use-2025-11-24";
 const MID_CONVERSATION_TOOL_CHANGES_BETA: &str = "mid-conversation-tool-changes-2026-07-01";
 const FILES_BETA: &str = "files-api-2025-04-14";
@@ -30,11 +35,40 @@ pub(crate) const ON_DEMAND_COMPACTION_BETA: &str = "compact-2026-09-04";
 pub(crate) const COMPUTER_USE_20250124_BETA: &str = "computer-use-2025-01-24";
 pub(crate) const THINKING_TITLES_BETA: &str = "thinking-display-titles-2026-12-01";
 pub(crate) const THINKING_UPDATES_BETA: &str = "thinking-display-updates-2026-08-18";
+pub(crate) const THINKING_BINDING_CONTROLS_BETA: &str = "thinking-binding-controls-2026-08-01";
 pub(crate) const FINE_GRAINED_TOOL_STREAMING_BETA: &str = "fine-grained-tool-streaming-2025-05-14";
 
 /// Anthropic-owned feature-driven beta contracts.
-#[derive(Debug, Clone, Copy, Default)]
-pub(crate) struct AnthropicRequestPolicy;
+#[derive(Debug, Clone, Default)]
+pub(crate) struct AnthropicRequestPolicy {
+    explicit_betas: Arc<[String]>,
+}
+
+impl AnthropicRequestPolicy {
+    pub(crate) fn with_explicit_betas(explicit_betas: &[String]) -> Self {
+        Self {
+            explicit_betas: explicit_betas.to_vec().into(),
+        }
+    }
+}
+
+pub(crate) fn resolve_explicit_mcp_client_beta<'a>(
+    betas: impl IntoIterator<Item = &'a str>,
+) -> Result<Option<&'a str>, Error> {
+    let mut mcp_betas = BTreeSet::new();
+    for beta in betas {
+        let beta = beta.trim();
+        if beta.starts_with(MCP_CLIENT_BETA_PREFIX) {
+            mcp_betas.insert(beta);
+        }
+    }
+    if mcp_betas.len() > 1 {
+        return Err(Error::invalid_input(
+            "multiple explicit mcp-client-* beta features are mutually exclusive",
+        ));
+    }
+    Ok(mcp_betas.into_iter().next())
+}
 
 impl MessagesRequestPolicy for AnthropicRequestPolicy {
     fn prepare(
@@ -43,8 +77,11 @@ impl MessagesRequestPolicy for AnthropicRequestPolicy {
         request: &LanguageRequest,
         options: &mut MessagesCallOptions,
     ) -> Result<MessagesRequestRequirements, Error> {
+        let explicit_mcp_beta =
+            resolve_explicit_mcp_client_beta(self.explicit_betas.iter().map(String::as_str))?;
         prepare_claude_reasoning(model, request, options)?;
         let mut requirements = context_requirements(request, options)?;
+        let mut needs_mcp_beta = false;
         if has_mid_conversation_tool_changes(request)? {
             requirements = requirements.with_beta_feature(MID_CONVERSATION_TOOL_CHANGES_BETA)?;
         }
@@ -60,6 +97,10 @@ impl MessagesRequestPolicy for AnthropicRequestPolicy {
                     }
                     if let Some(beta) = thinking_beta(fallback.thinking()) {
                         requirements = requirements.with_beta_feature(beta)?;
+                    }
+                    if fallback.thinking_block_binding().is_some() {
+                        requirements =
+                            requirements.with_beta_feature(THINKING_BINDING_CONTROLS_BETA)?;
                     }
                 }
             }
@@ -77,29 +118,50 @@ impl MessagesRequestPolicy for AnthropicRequestPolicy {
         }
 
         for tool in &request.tools {
+            for caller in tool.allowed_callers() {
+                if ToolCaller::from_wire_str(caller).is_none() {
+                    return Err(Error::invalid_input(
+                        "tool allowed_callers contains an unsupported Anthropic caller",
+                    ));
+                }
+            }
             let annotation = tool
                 .annotations()
                 .decode::<AnthropicToolOptions>()
                 .map_err(annotation_error)?;
+            if !tool.input_examples().is_empty()
+                || !tool.allowed_callers().is_empty()
+                || annotation
+                    .as_ref()
+                    .is_some_and(|options| !options.allowed_callers().is_empty())
+            {
+                requirements = requirements.with_beta_feature(ADVANCED_TOOL_USE_BETA)?;
+            }
             if let Some(anthropic_tool) = annotation
                 .as_ref()
                 .and_then(AnthropicToolOptions::anthropic_tool)
             {
-                let beta = match anthropic_tool {
-                    AnthropicTool::Advisor20260301(_) => Some(ADVISOR_TOOL_BETA),
-                    AnthropicTool::McpToolset(_) => Some(MCP_CLIENT_BETA),
-                    AnthropicTool::Computer20250124(_) => Some(COMPUTER_USE_20250124_BETA),
-                    AnthropicTool::Computer20251124(_) => Some(COMPUTER_USE_BETA),
-                    _ => None,
-                };
-                if let Some(beta) = beta {
-                    requirements = requirements.with_beta_feature(beta)?;
+                match anthropic_tool {
+                    AnthropicTool::Advisor20260301(_) => {
+                        requirements = requirements.with_beta_feature(ADVISOR_TOOL_BETA)?;
+                    }
+                    AnthropicTool::McpToolset(_) => {
+                        needs_mcp_beta = true;
+                    }
+                    AnthropicTool::Computer20250124(_) => {
+                        requirements =
+                            requirements.with_beta_feature(COMPUTER_USE_20250124_BETA)?;
+                    }
+                    AnthropicTool::Computer20251124(_) => {
+                        requirements = requirements.with_beta_feature(COMPUTER_USE_BETA)?;
+                    }
+                    _ => {}
                 }
             }
         }
 
         if options.mcp_servers().is_some() {
-            requirements = requirements.with_beta_feature(MCP_CLIENT_BETA)?;
+            needs_mcp_beta = true;
         }
 
         for message in &request.messages {
@@ -113,8 +175,8 @@ impl MessagesRequestPolicy for AnthropicRequestPolicy {
                     continue;
                 }
                 match item.data().get("type").and_then(serde_json::Value::as_str) {
-                    Some("mcp_tool_use" | "mcp_tool_result") => {
-                        requirements = requirements.with_beta_feature(MCP_CLIENT_BETA)?;
+                    Some("mcp_tool_use" | "mcp_tool_result" | "mcp_tool_listing") => {
+                        needs_mcp_beta = true;
                     }
                     Some("advisor_tool_result") => {
                         requirements = requirements.with_beta_feature(ADVISOR_TOOL_BETA)?;
@@ -128,6 +190,10 @@ impl MessagesRequestPolicy for AnthropicRequestPolicy {
                     _ => {}
                 }
             }
+        }
+
+        if needs_mcp_beta && explicit_mcp_beta.is_none() {
+            requirements = requirements.with_beta_feature(MCP_CLIENT_BETA)?;
         }
 
         Ok(requirements)
@@ -173,6 +239,13 @@ pub(crate) fn context_requirements(
     }
     if options
         .extra()
+        .get("thinking_block_binding")
+        .is_some_and(|value| !value.is_null())
+    {
+        requirements = requirements.with_beta_feature(THINKING_BINDING_CONTROLS_BETA)?;
+    }
+    if options
+        .extra()
         .get("compaction")
         .is_some_and(|value| !value.is_null())
     {
@@ -207,11 +280,33 @@ pub(crate) fn prepare_claude_reasoning(
     request: &LanguageRequest,
     options: &mut MessagesCallOptions,
 ) -> Result<(), Error> {
-    let (thinking, effort) = resolve_effective_reasoning(
+    let (mut thinking, effort) = resolve_effective_reasoning(
         request.generation.reasoning,
         options.thinking(),
         options.output_effort(),
     )?;
+    let reasoning_model = claude_reasoning_model(model.as_str());
+    let is_claude_5_6 = matches!(reasoning_model, CLAUDE_OPUS_5_6 | CLAUDE_SONNET_5_6);
+    if is_claude_5_6 && request.generation.max_output_tokens != Some(0) {
+        if thinking.is_none() {
+            thinking = Some(ThinkingConfig::adaptive());
+        }
+        if matches!(
+            thinking,
+            Some(ThinkingConfig::Enabled { .. } | ThinkingConfig::Adaptive { .. })
+        ) && !options
+            .extra()
+            .get("thinking_block_binding")
+            .is_some_and(|value| !value.is_null())
+        {
+            let mut extra = options.extra().clone();
+            extra.insert(
+                "thinking_block_binding".to_string(),
+                serde_json::json!(ThinkingBlockBinding::drop_block()),
+            );
+            *options = std::mem::take(options).with_extra(extra);
+        }
+    }
     if let Some(thinking) = thinking {
         *options = std::mem::take(options).with_thinking(thinking);
     }
@@ -222,12 +317,7 @@ pub(crate) fn prepare_claude_reasoning(
         request.tool_choice,
         Some(ToolChoice::Required | ToolChoice::Named { .. })
     );
-    validate_claude_reasoning(
-        claude_reasoning_model(model.as_str()),
-        forced_tool,
-        thinking,
-        effort,
-    )?;
+    validate_claude_reasoning(reasoning_model, forced_tool, thinking, effort)?;
     if let Some(ServerFallbacks::Explicit(fallbacks)) = options.fallbacks() {
         for fallback in fallbacks {
             validate_claude_reasoning(
@@ -243,8 +333,10 @@ pub(crate) fn prepare_claude_reasoning(
         .task_budget()
         .is_some_and(|budget| budget.total() < 20_000)
         && matches!(
-            model.as_str(),
-            CLAUDE_FABLE_5_2
+            reasoning_model,
+            CLAUDE_OPUS_5_6
+                | CLAUDE_SONNET_5_6
+                | CLAUDE_FABLE_5_2
                 | CLAUDE_FABLE_5_1
                 | CLAUDE_FABLE_5
                 | CLAUDE_MYTHOS_5_2
@@ -288,7 +380,9 @@ pub(crate) fn validate_claude_reasoning(
     resolve_effective_reasoning(None, thinking, effort)?;
     let always_adaptive = matches!(
         model,
-        CLAUDE_OPUS_5_5
+        CLAUDE_OPUS_5_6
+            | CLAUDE_SONNET_5_6
+            | CLAUDE_OPUS_5_5
             | CLAUDE_FABLE_5_2
             | CLAUDE_FABLE_5_1
             | CLAUDE_FABLE_5
@@ -363,7 +457,9 @@ pub(crate) fn validate_claude_reasoning(
         && (matches!(thinking, Some(ThinkingConfig::Enabled { .. }))
             || matches!(
                 model,
-                CLAUDE_OPUS_5_5
+                CLAUDE_OPUS_5_6
+                    | CLAUDE_SONNET_5_6
+                    | CLAUDE_OPUS_5_5
                     | CLAUDE_SONNET_5_5
                     | CLAUDE_FABLE_5_2
                     | CLAUDE_MYTHOS_5_2
@@ -521,7 +617,7 @@ mod tests {
             .expect("computer tool"),
         ];
 
-        let requirements = AnthropicRequestPolicy
+        let requirements = AnthropicRequestPolicy::default()
             .prepare(
                 &ModelId::new("future-model").expect("model"),
                 &request,
@@ -571,7 +667,7 @@ mod tests {
             ],
         )]);
 
-        let requirements = AnthropicRequestPolicy
+        let requirements = AnthropicRequestPolicy::default()
             .prepare(
                 &ModelId::new("future-model").expect("model"),
                 &request,
@@ -615,7 +711,7 @@ mod tests {
             .expect("MCP tool"),
         ];
 
-        let requirements = AnthropicRequestPolicy
+        let requirements = AnthropicRequestPolicy::default()
             .prepare(
                 &ModelId::new("future-claude").expect("model"),
                 &request,
@@ -648,7 +744,7 @@ mod tests {
             .with_inference_geo(InferenceGeo::Us)
             .with_context_management(ContextManagement::new().with_edit(CompactionEdit::new()));
 
-        let requirements = AnthropicRequestPolicy
+        let requirements = AnthropicRequestPolicy::default()
             .prepare(
                 &ModelId::new("claude-haiku-4-5-future").expect("model"),
                 &request,
@@ -674,7 +770,7 @@ mod tests {
             Message::text(MessageRole::User, "start"),
             Message::text(MessageRole::System, "updated policy"),
         ]);
-        let requirements = AnthropicRequestPolicy
+        let requirements = AnthropicRequestPolicy::default()
             .prepare(
                 &ModelId::new("future-claude").expect("model"),
                 &request,
@@ -699,7 +795,7 @@ mod tests {
             siumai_core::ToolSpec::new("lookup", None, serde_json::json!({"type": "object"}))
                 .expect("tool"),
         );
-        let requirements = AnthropicRequestPolicy
+        let requirements = AnthropicRequestPolicy::default()
             .prepare(
                 &ModelId::new("future-claude").expect("model"),
                 &request,

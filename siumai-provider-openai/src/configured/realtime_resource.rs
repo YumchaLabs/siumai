@@ -140,7 +140,9 @@ fn client_secret_request_plan(
 
 const fn client_secret_target(route: OpenAiRealtimeRoute) -> &'static str {
     match route {
-        OpenAiRealtimeRoute::Conversation => "realtime/client_secrets",
+        OpenAiRealtimeRoute::Conversation | OpenAiRealtimeRoute::Transcription => {
+            "realtime/client_secrets"
+        }
         OpenAiRealtimeRoute::Translation => "realtime/translations/client_secrets",
     }
 }

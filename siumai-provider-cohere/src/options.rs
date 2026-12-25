@@ -119,10 +119,12 @@ fn canonical_chat_field(field: &str) -> Option<&'static str> {
         "frequencyPenalty" | "frequency_penalty" => Some("frequencyPenalty"),
         "presencePenalty" | "presence_penalty" => Some("presencePenalty"),
         "safetyMode" | "safety_mode" => Some("safetyMode"),
+        "citationOptions" | "citation_options" => Some("citationOptions"),
         "documents" => Some("documents"),
         "responseFormat" | "response_format" => Some("responseFormat"),
         "strictTools" | "strict_tools" => Some("strictTools"),
         "logprobs" => Some("logprobs"),
+        "priority" => Some("priority"),
         _ => None,
     }
 }

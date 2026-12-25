@@ -480,6 +480,7 @@ pub struct ArrayElementExtractor {
     max_bytes: usize,
     bytes_received: usize,
     limit_exceeded: bool,
+    eager_containers: bool,
     state: ArrayScanState,
     fragment: JsonFragment,
 }
@@ -508,9 +509,17 @@ impl ArrayElementExtractor {
             max_bytes,
             bytes_received: 0,
             limit_exceeded: false,
+            eager_containers: false,
             state: ArrayScanState::Start,
             fragment: JsonFragment::default(),
         }
+    }
+
+    /// Emit completed JSON object/array elements as soon as their closing `}` or `]`
+    /// arrives, without waiting for the trailing `,` or `]` delimiter.
+    pub const fn with_eager_containers(mut self, eager: bool) -> Self {
+        self.eager_containers = eager;
+        self
     }
 
     /// Feed a newly arrived text delta and return any newly completed elements.
@@ -608,9 +617,35 @@ impl ArrayElementExtractor {
                 }
                 return element;
             }
-            ArrayScanState::WrapperKey
-            | ArrayScanState::SkipWrapperValue
-            | ArrayScanState::Element => {
+            ArrayScanState::AfterElement => match ch {
+                ' ' | '\t' | '\r' | '\n' => {}
+                ',' => self.state = ArrayScanState::Element,
+                ']' => self.stop(),
+                _ => self.stop(),
+            },
+            ArrayScanState::Element => {
+                if !self.fragment.push(ch) {
+                    self.stop();
+                } else if self.eager_containers
+                    && matches!(ch, '}' | ']')
+                    && self.fragment.at_boundary()
+                    && self
+                        .fragment
+                        .text
+                        .as_bytes()
+                        .first()
+                        .is_some_and(|first| matches!(first, b'{' | b'['))
+                {
+                    let element = serde_json::from_str(&self.fragment.text).ok();
+                    if element.is_some() {
+                        self.fragment.text.clear();
+                        self.state = ArrayScanState::AfterElement;
+                        return element;
+                    }
+                    self.stop();
+                }
+            }
+            ArrayScanState::WrapperKey | ArrayScanState::SkipWrapperValue => {
                 if !self.fragment.push(ch) {
                     self.stop();
                 }
@@ -636,6 +671,7 @@ enum ArrayScanState {
     WrappedArray,
     SkipWrapperValue,
     Element,
+    AfterElement,
     Done,
 }
 

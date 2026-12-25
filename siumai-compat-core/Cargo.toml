@@ -8,11 +8,13 @@ description = "Reusable provider execution engines and shared HTTP, SSE, and pol
 license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/siumai-compat-core"
+readme = "README.md"
 keywords = ["llm", "ai", "sse", "compat"]
 categories = ["api-bindings"]
 
 [package.metadata.docs.rs]
 all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []

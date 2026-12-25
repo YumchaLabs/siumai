@@ -19,8 +19,13 @@ pub const MAX_RETRY_AFTER_HINT: Duration = Duration::from_secs(24 * 60 * 60);
 #[derive(Debug, Clone, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum DiagnosticTextError {
+    /// Text exceeded the maximum allowed UTF-8 byte length.
     #[error("public diagnostic text exceeds {maximum} bytes")]
-    TooLong { maximum: usize },
+    TooLong {
+        /// Maximum permitted byte length.
+        maximum: usize,
+    },
+    /// Text contained ASCII or Unicode control characters.
     #[error("public diagnostic text contains control characters")]
     ControlCharacter,
 }
@@ -35,6 +40,7 @@ pub enum DiagnosticTextError {
 pub struct PublicDiagnosticText(String);
 
 impl PublicDiagnosticText {
+    /// Validate and wrap dynamic text for use in public diagnostics.
     pub fn new(value: impl Into<String>) -> Result<Self, DiagnosticTextError> {
         let value = value.into();
         if value.len() > MAX_PUBLIC_DIAGNOSTIC_TEXT_BYTES {
@@ -48,6 +54,7 @@ impl PublicDiagnosticText {
         Ok(Self(value))
     }
 
+    /// Borrow the validated diagnostic text.
     pub fn as_str(&self) -> &str {
         &self.0
     }
@@ -93,27 +100,49 @@ impl<'de> Deserialize<'de> for PublicDiagnosticText {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ErrorKind {
+    /// Caller supplied an invalid request, parameter, or identifier.
     InvalidInput,
+    /// Provider, endpoint, transport, or model configuration is invalid.
     Configuration,
+    /// Provider rejected credentials or authentication failed.
     Authentication,
+    /// Authenticated caller lacks permission for the requested resource or model.
     Authorization,
+    /// Requested capability, option, or model family is unsupported by the target.
     Unsupported,
+    /// Provider throttled the request due to rate limits.
     RateLimited,
+    /// Account quota, billing balance, or usage cap has been exhausted.
     QuotaExceeded,
+    /// Input and requested output exceeded the model's context window.
     ContextWindowExceeded,
+    /// Operation exceeded its configured deadline or timeout.
     Timeout,
+    /// Upstream service is temporarily unavailable or overloaded.
     Unavailable,
+    /// Caller cancelled the operation before completion.
     Cancelled,
+    /// Network, TLS, proxy, or connection-level failure occurred.
     Transport,
+    /// Wire payload could not be decoded or failed protocol validation.
     Protocol,
+    /// Provider returned an explicit server-side failure.
     Provider,
+    /// Established stream ended before emitting a canonical terminal event.
     UnexpectedEof,
+    /// Provider response or stream exceeded local safety size bounds.
     ResponseLimit,
+    /// Request exceeded a declared model or resource cardinality limit.
     LimitExceeded,
+    /// Provider returned fewer results or items than requested.
     PartialResult,
+    /// Provider violated an expected protocol state-machine invariant.
     ProtocolViolation,
+    /// Structured output parsing or JSON Schema validation failed.
     StructuredOutput,
+    /// Tool lookup, validation, approval, or execution failed.
     Tool,
+    /// Unexpected internal invariant failure inside the SDK or runtime.
     Internal,
 }
 
@@ -121,13 +150,21 @@ pub enum ErrorKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ResourceKind {
+    /// Number of input items in an embedding batch.
     EmbeddingInputs,
+    /// Input token count for an embedding request.
     EmbeddingTokens,
+    /// Number of candidate documents in a rerank request.
     RerankCandidates,
+    /// Number of generated images in an image request.
     ImageOutputs,
+    /// Input text length in UTF-8 bytes for speech synthesis.
     SpeechTextBytes,
+    /// Input text length in Unicode scalar values for speech synthesis.
     SpeechTextCharacters,
+    /// Input audio payload size in bytes for transcription.
     TranscriptionAudioBytes,
+    /// Input audio duration in seconds for transcription.
     TranscriptionDurationSeconds,
 }
 
@@ -135,14 +172,22 @@ pub enum ResourceKind {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ErrorDetail {
+    /// A request exceeded a published resource cap.
     LimitExceeded {
+        /// The bounded resource that was exceeded.
         resource: ResourceKind,
+        /// Observed count or size.
         actual: u64,
+        /// Maximum permitted count or size.
         maximum: u64,
     },
+    /// A response returned fewer items than required.
     PartialResult {
+        /// The resource whose cardinality fell short.
         resource: ResourceKind,
+        /// Expected item count.
         expected: u64,
+        /// Actual item count returned by the provider.
         actual: u64,
     },
 }
@@ -150,9 +195,13 @@ pub enum ErrorDetail {
 /// Where a failure occurred.
 #[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
 pub struct ErrorContext {
+    /// Model operation that failed, if known.
     pub operation: Option<ModelOperation>,
+    /// Canonical provider identifier, if known.
     pub provider: Option<ProviderId>,
+    /// Registry route identifier that handled the call, if routed.
     pub route: Option<RouteId>,
+    /// Target model identifier, if known.
     pub model: Option<ModelId>,
 }
 
@@ -213,65 +262,78 @@ impl Serialize for ResponseDiagnostics {
 }
 
 impl ResponseDiagnostics {
+    /// Return the HTTP status code reported by the provider, if any.
     pub fn status(&self) -> Option<u16> {
         self.status
     }
 
+    /// Return the sanitized provider-specific error code, if any.
     pub fn provider_code(&self) -> Option<&str> {
         self.provider_code
             .as_ref()
             .map(PublicDiagnosticText::as_str)
     }
 
+    /// Return the sanitized provider-specific error type, if any.
     pub fn provider_type(&self) -> Option<&str> {
         self.provider_type
             .as_ref()
             .map(PublicDiagnosticText::as_str)
     }
 
+    /// Return the sanitized parameter name blamed by the provider, if any.
     pub fn provider_param(&self) -> Option<&str> {
         self.provider_param
             .as_ref()
             .map(PublicDiagnosticText::as_str)
     }
 
+    /// Return the provider-assigned request identifier for support correlation, if any.
     pub fn request_id(&self) -> Option<&str> {
         self.request_id.as_ref().map(PublicDiagnosticText::as_str)
     }
 
+    /// Return the bounded retry delay suggested by the provider, if any.
     pub fn retry_after(&self) -> Option<Duration> {
         self.retry_after
     }
 
+    /// Return `true` when the raw error body was truncated to fit local bounds.
     pub fn body_truncated(&self) -> bool {
         self.body_truncated
     }
 
+    /// Record the HTTP status code.
     pub fn with_status(mut self, status: u16) -> Self {
         self.status = Some(status);
         self
     }
 
+    /// Record the sanitized provider error code.
     pub fn with_provider_code(mut self, code: PublicDiagnosticText) -> Self {
         self.provider_code = Some(code);
         self
     }
 
+    /// Record the sanitized provider error type.
     pub fn with_provider_type(mut self, provider_type: PublicDiagnosticText) -> Self {
         self.provider_type = Some(provider_type);
         self
     }
 
+    /// Record the sanitized provider error parameter name.
     pub fn with_provider_param(mut self, provider_param: PublicDiagnosticText) -> Self {
         self.provider_param = Some(provider_param);
         self
     }
 
+    /// Record the provider request identifier.
     pub fn with_request_id(mut self, request_id: PublicDiagnosticText) -> Self {
         self.request_id = Some(request_id);
         self
     }
 
+    /// Record a retry delay hint when it does not exceed [`MAX_RETRY_AFTER_HINT`].
     pub fn with_retry_after(mut self, retry_after: Duration) -> Self {
         if retry_after <= MAX_RETRY_AFTER_HINT {
             self.retry_after = Some(retry_after);
@@ -285,6 +347,7 @@ impl ResponseDiagnostics {
         self
     }
 
+    /// Mark whether the underlying error body was truncated.
     pub fn with_body_truncated(mut self, body_truncated: bool) -> Self {
         self.body_truncated = body_truncated;
         self
@@ -345,8 +408,11 @@ impl SensitiveErrorSource {
     }
 }
 
+/// Default byte limit for retained sensitive error response bodies (64 KiB).
 pub const DEFAULT_SENSITIVE_BODY_LIMIT: usize = 64 * 1024;
+/// Default maximum number of headers retained in a [`SensitiveResponse`].
 pub const DEFAULT_SENSITIVE_HEADER_COUNT_LIMIT: usize = 64;
+/// Default byte limit per header value retained in a [`SensitiveResponse`] (4 KiB).
 pub const DEFAULT_SENSITIVE_HEADER_VALUE_LIMIT: usize = 4 * 1024;
 
 impl fmt::Debug for SensitiveResponse {
@@ -363,10 +429,12 @@ impl fmt::Debug for SensitiveResponse {
 }
 
 impl SensitiveResponse {
+    /// Capture raw response headers and body using the default retention limits.
     pub fn new(headers: BTreeMap<String, String>, body: Vec<u8>) -> Self {
         Self::with_limit(headers, body, DEFAULT_SENSITIVE_BODY_LIMIT)
     }
 
+    /// Capture raw response headers and body with a custom maximum body byte length.
     pub fn with_limit(
         headers: BTreeMap<String, String>,
         body: Vec<u8>,
@@ -381,6 +449,7 @@ impl SensitiveResponse {
         )
     }
 
+    /// Capture raw response headers and body with explicit header and body bounds.
     pub fn with_limits(
         headers: BTreeMap<String, String>,
         mut body: Vec<u8>,
@@ -412,6 +481,7 @@ impl SensitiveResponse {
         (&self.headers, &self.body)
     }
 
+    /// Return `true` if either headers or body were truncated to satisfy retention bounds.
     pub fn was_truncated(&self) -> bool {
         self.headers_truncated || self.body_truncated
     }
@@ -463,26 +533,32 @@ impl Error {
         }
     }
 
+    /// Construct an [`ErrorKind::InvalidInput`] error.
     pub fn invalid_input(message: impl Into<PublicDiagnosticText>) -> Self {
         Self::new(ErrorKind::InvalidInput, message)
     }
 
+    /// Construct an [`ErrorKind::Configuration`] error.
     pub fn configuration(message: impl Into<PublicDiagnosticText>) -> Self {
         Self::new(ErrorKind::Configuration, message)
     }
 
+    /// Construct an [`ErrorKind::Unsupported`] error.
     pub fn unsupported(message: impl Into<PublicDiagnosticText>) -> Self {
         Self::new(ErrorKind::Unsupported, message)
     }
 
+    /// Construct an [`ErrorKind::Tool`] error.
     pub fn tool(message: impl Into<PublicDiagnosticText>) -> Self {
         Self::new(ErrorKind::Tool, message)
     }
 
+    /// Construct an [`ErrorKind::StructuredOutput`] error.
     pub fn structured_output(message: impl Into<PublicDiagnosticText>) -> Self {
         Self::new(ErrorKind::StructuredOutput, message)
     }
 
+    /// Construct an [`ErrorKind::UnexpectedEof`] error for an unterminated stream.
     pub fn unexpected_eof() -> Self {
         Self::new(
             ErrorKind::UnexpectedEof,
@@ -490,10 +566,12 @@ impl Error {
         )
     }
 
+    /// Construct an [`ErrorKind::Cancelled`] error.
     pub fn cancelled(message: impl Into<PublicDiagnosticText>) -> Self {
         Self::new(ErrorKind::Cancelled, message)
     }
 
+    /// Construct an [`ErrorKind::LimitExceeded`] error with structured [`ErrorDetail::LimitExceeded`] metadata.
     pub fn limit_exceeded(resource: ResourceKind, actual: u64, maximum: u64) -> Self {
         Self::new(ErrorKind::LimitExceeded, "provider model limit exceeded").with_detail(
             ErrorDetail::LimitExceeded {
@@ -504,6 +582,7 @@ impl Error {
         )
     }
 
+    /// Construct an [`ErrorKind::PartialResult`] error with structured [`ErrorDetail::PartialResult`] metadata.
     pub fn partial_result(resource: ResourceKind, expected: u64, actual: u64) -> Self {
         Self::new(
             ErrorKind::PartialResult,
@@ -516,10 +595,12 @@ impl Error {
         })
     }
 
+    /// Construct an [`ErrorKind::ProtocolViolation`] error.
     pub fn protocol_violation(message: impl Into<PublicDiagnosticText>) -> Self {
         Self::new(ErrorKind::ProtocolViolation, message)
     }
 
+    /// Return the stable classification of this error.
     pub fn kind(&self) -> ErrorKind {
         self.kind
     }
@@ -542,18 +623,22 @@ impl Error {
         self
     }
 
+    /// Return the sanitized diagnostic message.
     pub fn message(&self) -> &str {
         self.message.as_str()
     }
 
+    /// Return the provider, route, model, and operation context for this error.
     pub fn context(&self) -> &ErrorContext {
         self.context.as_ref()
     }
 
+    /// Return structured failure details for limit or cardinality errors, if present.
     pub fn detail(&self) -> Option<&ErrorDetail> {
         self.detail.as_deref()
     }
 
+    /// Return sanitized HTTP and provider response diagnostics, if available.
     pub fn diagnostics(&self) -> Option<&ResponseDiagnostics> {
         self.diagnostics.as_deref()
     }
@@ -624,11 +709,13 @@ impl Error {
         self.partial.take().map(|partial| *partial)
     }
 
+    /// Attach bounded observational partial output captured before the failure.
     pub fn with_partial(mut self, partial: PartialLanguageOutput) -> Self {
         self.partial = Some(Box::new(partial));
         self
     }
 
+    /// Attach optional bounded partial output when `Some`.
     pub fn with_optional_partial(mut self, partial: Option<PartialLanguageOutput>) -> Self {
         if let Some(partial) = partial {
             self.partial = Some(Box::new(partial));
@@ -636,6 +723,7 @@ impl Error {
         self
     }
 
+    /// Attach provider, model, route, and operation context to this error.
     pub fn with_context(mut self, context: ErrorContext) -> Self {
         self.context = Box::new(context);
         self
@@ -652,21 +740,25 @@ impl Error {
         self
     }
 
+    /// Attach structured [`ErrorDetail`] metadata.
     pub fn with_detail(mut self, detail: ErrorDetail) -> Self {
         self.detail = Some(Box::new(detail));
         self
     }
 
+    /// Attach sanitized [`ResponseDiagnostics`].
     pub fn with_diagnostics(mut self, diagnostics: ResponseDiagnostics) -> Self {
         self.diagnostics = Some(Box::new(diagnostics));
         self
     }
 
+    /// Attach redacted [`SensitiveResponse`] material for explicit trusted inspection.
     pub fn with_sensitive_response(mut self, response: SensitiveResponse) -> Self {
         self.sensitive_response = Some(Box::new(response));
         self
     }
 
+    /// Attach an underlying source error redacted from default `Display`/`Debug` output.
     pub fn with_source(mut self, source: impl StdError + Send + Sync + 'static) -> Self {
         self.source = Some(Box::new(SensitiveErrorSource {
             source: Box::new(source),
@@ -677,7 +769,39 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{:?}: {}", self.kind, self.message)
+        write!(formatter, "{:?}: {}", self.kind, self.message)?;
+        let mut first = true;
+        let mut write_field = |formatter: &mut fmt::Formatter<'_>,
+                               key: &str,
+                               value: &dyn fmt::Display|
+         -> fmt::Result {
+            if first {
+                formatter.write_str(" (")?;
+                first = false;
+            } else {
+                formatter.write_str(", ")?;
+            }
+            write!(formatter, "{key}={value}")
+        };
+        if let Some(provider) = &self.context.provider {
+            write_field(formatter, "provider", provider)?;
+        }
+        if let Some(model) = &self.context.model {
+            write_field(formatter, "model", model)?;
+        }
+        if let Some(status) = self.status() {
+            write_field(formatter, "status", &status)?;
+        }
+        if let Some(code) = self.provider_code() {
+            write_field(formatter, "code", &code)?;
+        }
+        if let Some(retry_after) = self.retry_after() {
+            write_field(formatter, "retry_after_ms", &retry_after.as_millis())?;
+        }
+        if !first {
+            formatter.write_str(")")?;
+        }
+        Ok(())
     }
 }
 

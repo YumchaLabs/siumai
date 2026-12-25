@@ -47,13 +47,10 @@ jobs:
       - name: Install Rust toolchain
         uses: ./.github/actions/install-rust
 
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
-
       - name: Generate GitHub token (optional)
         id: app_token
         if: ${{ env.RELEASE_PLZ_APP_ID != '' && env.RELEASE_PLZ_APP_PRIVATE_KEY != '' }}
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ env.RELEASE_PLZ_APP_ID }}
           private-key: ${{ env.RELEASE_PLZ_APP_PRIVATE_KEY }}
@@ -69,19 +66,14 @@ jobs:
           # Fallback to `GITHUB_TOKEN` (note: PR checks may not run).
           GITHUB_TOKEN: ${{ steps.app_token.outputs.token || secrets.RELEASE_PLZ_TOKEN || secrets.GITHUB_TOKEN }}
 
-  # Publish unpublished packages + create tag + GitHub release.
-  # The actual publish step is intentionally manual; release PR creation stays automatic.
-  release-plz-release:
-    name: Release-plz release
+  # Fail closed on Linux before allocating a scarce macOS runner or publishing.
+  release-preflight:
+    name: Release Preflight
     runs-on: ubuntu-26.04
-    timeout-minutes: 45
+    timeout-minutes: 10
     if: ${{ github.repository_owner == 'YumchaLabs' && github.event_name == 'workflow_dispatch' && inputs.release == 'true' && github.ref == 'refs/heads/main' }}
-    env:
-      RELEASE_PLZ_APP_ID: ${{ secrets.RELEASE_PLZ_APP_ID }}
-      RELEASE_PLZ_APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
     permissions:
-      contents: write
-      id-token: write
+      contents: read
     concurrency:
       group: release-plz-release
       cancel-in-progress: false
@@ -122,22 +114,79 @@ jobs:
             exit 1
           fi
 
+  # Hermetic macOS verification runs only at release time to conserve GitHub macOS runners.
+  verify-macos:
+    name: Verify (macos-26)
+    needs: [release-preflight]
+    runs-on: macos-26
+    timeout-minutes: 35
+    if: ${{ github.repository_owner == 'YumchaLabs' && github.event_name == 'workflow_dispatch' && inputs.release == 'true' && github.ref == 'refs/heads/main' }}
+    permissions:
+      contents: read
+    env:
+      CARGO_INCREMENTAL: "0"
+      CARGO_PROFILE_DEV_DEBUG: "0"
+      CARGO_PROFILE_TEST_DEBUG: "0"
+      RUSTFLAGS: "-C debuginfo=0"
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+
       - name: Install Rust toolchain
         uses: ./.github/actions/install-rust
+        with:
+          components: clippy
 
-      - name: Cache dependencies
-        uses: Swatinem/rust-cache@d1527c8f67ef9af357290475d4af4b0fab8f12e0 # v2.9.3
+      - name: Install cargo-nextest
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
+        with:
+          tool: nextest
+
+      - name: Clippy workspace (macos-26)
+        run: cargo clippy --locked --workspace --all-targets --all-features -- -D warnings
+
+      - name: Run workspace test suite (macos-26)
+        run: cargo nextest run --locked --profile ci --workspace --all-features --no-fail-fast
+
+  # Publish unpublished packages + create tag + GitHub release.
+  # The actual publish step is intentionally manual; release PR creation stays automatic.
+  release-plz-release:
+    name: Release-plz release
+    needs: [release-preflight, verify-macos]
+    runs-on: ubuntu-26.04
+    timeout-minutes: 45
+    if: ${{ github.repository_owner == 'YumchaLabs' && github.event_name == 'workflow_dispatch' && inputs.release == 'true' && github.ref == 'refs/heads/main' }}
+    env:
+      RELEASE_PLZ_APP_ID: ${{ secrets.RELEASE_PLZ_APP_ID }}
+      RELEASE_PLZ_APP_PRIVATE_KEY: ${{ secrets.RELEASE_PLZ_APP_PRIVATE_KEY }}
+    permissions:
+      contents: write
+      id-token: write
+    concurrency:
+      group: release-plz-release
+      cancel-in-progress: false
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          persist-credentials: false
+
+      - name: Install Rust toolchain
+        uses: ./.github/actions/install-rust
 
       - name: Generate GitHub token (optional)
         id: app_token
         if: ${{ env.RELEASE_PLZ_APP_ID != '' && env.RELEASE_PLZ_APP_PRIVATE_KEY != '' }}
-        uses: actions/create-github-app-token@f418cff399f7aef4c2f0ad47e25ca7a6abbdd6fc # v3.4.0
+        uses: actions/create-github-app-token@acaece7d8da19e4b5d04e168913c70a76932682e # v3.5.0
         with:
           app-id: ${{ env.RELEASE_PLZ_APP_ID }}
           private-key: ${{ env.RELEASE_PLZ_APP_PRIVATE_KEY }}
 
       - name: Install release tooling
-        uses: taiki-e/install-action@ba5e746c23a7afe3397118297613968c6e2d46e6 # v2.90.16
+        uses: taiki-e/install-action@f3a5dec8ce3745cc672898b7480dc5425573cb87 # v2.91.8
         with:
           tool: release-plz@0.5.0
 

@@ -1,21 +1,26 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
 use serde_json::{Map, Value};
 use siumai_core::{
-    Citation, ContentPart, DEFAULT_TOOL_INPUT_BYTE_LIMIT, Error, ErrorKind,
-    LanguageCompletionReason, LanguageIncompleteReason, LanguageResponse, LanguageTermination,
-    ModelId, OpaqueProviderItem, ProviderProvenance, ProviderScope, ToolCall, Usage, UsageValue,
+    Citation, ContentPart, DEFAULT_OPAQUE_ITEM_LIMIT, DEFAULT_TOOL_INPUT_BYTE_LIMIT, Error,
+    ErrorKind, LanguageCompletionReason, LanguageIncompleteReason, LanguageResponse,
+    LanguageTermination, ModelId, OpaqueProviderItem, ProviderProvenance, ProviderScope, ToolCall,
+    Usage, UsageValue,
 };
 
 use super::ChatCompletionsDialect;
-use super::reasoning::preserve_reasoning_details;
-use super::wire::{AssistantMessageWire, ChatResponseWire, ToolCallWire, UsageWire};
+use super::dialect::{ContentThinkingMode, ReasoningTokenAccounting};
+use super::reasoning::{preserve_reasoning_details, preserve_tool_call_extra_content};
+use super::wire::{
+    AssistantMessageWire, ChatResponseWire, ToolCallWire, UsageWire, WireMessageContent,
+};
 use crate::bounds::is_http_url;
 use crate::openai_error::SanitizedJsonError;
 
 const MAX_PROVIDER_METADATA_ENTRIES: usize = 32;
 const MAX_PROVIDER_METADATA_KEY_BYTES: usize = 128;
 const MAX_PROVIDER_METADATA_BYTES: usize = 32 * 1024;
+const MAX_LARGE_METADATA_FIELD_BYTES: usize = DEFAULT_OPAQUE_ITEM_LIMIT;
 
 pub fn decode_response(
     scope: &ProviderScope,
@@ -48,6 +53,18 @@ pub fn decode_response(
         .transpose()?
         .ok_or_else(|| protocol_error("Chat Completions response omitted its finish reason"))?;
     let audio_output_observed = has_audio_output(&choice.message.extra);
+    let mut response_extra = wire.extra;
+    if let Some(logprobs) = choice.logprobs.filter(|value| !value.is_null()) {
+        response_extra.insert("logprobs".to_string(), logprobs);
+    }
+    if let Some(audio) = choice
+        .message
+        .extra
+        .get("audio")
+        .filter(|value| !value.is_null())
+    {
+        response_extra.insert("audio".to_string(), audio.clone());
+    }
     let content = decode_message(scope, &model, choice.message, dialect, &termination)?;
 
     let termination = with_refusal_termination(termination, &content);
@@ -62,7 +79,7 @@ pub fn decode_response(
         content,
         termination,
         usage,
-        selected_response_metadata(&wire.extra)?,
+        selected_response_metadata(&response_extra)?,
     )
 }
 
@@ -144,12 +161,12 @@ fn decode_message(
         });
     }
     if let Some(value) = message.content {
-        decode_content(scope, model, value, &mut content)?;
+        decode_content(scope, model, value, dialect, &mut content)?;
     }
     if let Some(annotations) = message.extra.get("annotations") {
         let mut citations = Vec::new();
         decode_citations(annotations, &mut citations)?;
-        validate_citation_bounds(&citations, || text_length(&content))?;
+        sanitize_citation_bounds(&mut citations, || text_length(&content));
         content.extend(citations.into_iter().map(ContentPart::Citation));
     }
     if let Some(field) = dialect.reasoning_details_field()
@@ -165,9 +182,25 @@ fn decode_message(
             reason: Some(reason),
         });
     }
-    for call in message.tool_calls {
-        if let Some(call) = decode_tool_call(call, termination)? {
-            content.push(ContentPart::ToolCall(call));
+    let mut used_call_ids: BTreeSet<String> = message
+        .tool_calls
+        .iter()
+        .filter_map(|call| {
+            let trimmed = call.id.trim();
+            (!trimmed.is_empty()).then(|| call.id.clone())
+        })
+        .collect();
+    for (index, call) in message.tool_calls.into_iter().enumerate() {
+        let extra_content = call.extra_content.clone();
+        if let Some(decoded_call) = decode_tool_call(call, index, &mut used_call_ids, termination)?
+        {
+            let call_id = decoded_call.id().to_owned();
+            content.push(ContentPart::ToolCall(decoded_call));
+            if let Some(extra) = extra_content.filter(|value| !value.is_null()) {
+                content.push(ContentPart::ProviderOpaque(
+                    preserve_tool_call_extra_content(scope, model, &call_id, extra)?,
+                ));
+            }
         }
     }
     Ok(content)
@@ -176,16 +209,16 @@ fn decode_message(
 fn decode_content(
     scope: &ProviderScope,
     model: &ModelId,
-    value: Value,
+    value: WireMessageContent,
+    dialect: &ChatCompletionsDialect,
     output: &mut Vec<ContentPart>,
 ) -> Result<(), Error> {
     match value {
-        Value::Null => Ok(()),
-        Value::String(text) => {
+        WireMessageContent::Text(text) => {
             output.push(ContentPart::Text { text });
             Ok(())
         }
-        Value::Array(parts) => {
+        WireMessageContent::Parts(parts) => {
             for part in parts {
                 let object = part.as_object().ok_or_else(|| {
                     protocol_error("Chat Completions content part was not an object")
@@ -196,6 +229,15 @@ fn decode_content(
                         output.push(ContentPart::Text {
                             text: text.to_string(),
                         });
+                    }
+                    Some("thinking")
+                        if dialect.content_thinking_mode() != ContentThinkingMode::Disabled =>
+                    {
+                        if let Some(text) = extract_thinking_text(object)
+                            && !text.is_empty()
+                        {
+                            output.push(ContentPart::Reasoning { text });
+                        }
                     }
                     Some("refusal") => {
                         let reason = required_string(object, "refusal")?;
@@ -218,9 +260,35 @@ fn decode_content(
             }
             Ok(())
         }
-        _ => Err(protocol_error(
-            "Chat Completions message content had an unsupported JSON shape",
-        )),
+    }
+}
+
+pub(super) fn extract_thinking_text(object: &Map<String, Value>) -> Option<String> {
+    match object.get("thinking") {
+        Some(Value::Array(items)) => {
+            let mut combined = String::new();
+            for item in items {
+                let Some(entry) = item.as_object() else {
+                    continue;
+                };
+                if entry
+                    .get("type")
+                    .and_then(Value::as_str)
+                    .is_some_and(|kind| kind != "text")
+                {
+                    continue;
+                }
+                if let Some(text) = entry.get("text").and_then(Value::as_str) {
+                    combined.push_str(text);
+                }
+            }
+            Some(combined)
+        }
+        Some(Value::String(text)) => Some(text.clone()),
+        _ => object
+            .get("text")
+            .and_then(Value::as_str)
+            .map(str::to_owned),
     }
 }
 
@@ -270,13 +338,12 @@ pub(crate) fn decode_citations(value: &Value, output: &mut Vec<Citation>) -> Res
                 "Chat Completions url_citation URL was invalid",
             ));
         }
-        let start = citation.get("start_index").and_then(Value::as_u64);
-        let end = citation.get("end_index").and_then(Value::as_u64);
-        if !matches!((start, end), (Some(start), Some(end)) if start <= end) {
-            return Err(protocol_error(
-                "Chat Completions url_citation bounds were invalid",
-            ));
-        }
+        let start = parse_optional_citation_index(citation.get("start_index"))?;
+        let end = parse_optional_citation_index(citation.get("end_index"))?;
+        let (start, end) = match (start, end) {
+            (Some(start), Some(end)) if start <= end => (Some(start), Some(end)),
+            _ => (None, None),
+        };
         let title = citation.get("title").and_then(Value::as_str);
         if title.is_some_and(|title| {
             title.len() > MAX_TITLE_BYTES || title.chars().any(char::is_control)
@@ -297,22 +364,34 @@ pub(crate) fn decode_citations(value: &Value, output: &mut Vec<Citation>) -> Res
     Ok(())
 }
 
-pub(crate) fn validate_citation_bounds(
-    citations: &[Citation],
+fn parse_optional_citation_index(value: Option<&Value>) -> Result<Option<u64>, Error> {
+    match value {
+        None | Some(Value::Null) => Ok(None),
+        Some(value) => value
+            .as_u64()
+            .map(Some)
+            .ok_or_else(|| protocol_error("Chat Completions url_citation bounds were invalid")),
+    }
+}
+
+pub(crate) fn sanitize_citation_bounds(
+    citations: &mut [Citation],
     text_length: impl FnOnce() -> usize,
-) -> Result<(), Error> {
-    if !citations.is_empty() {
-        let text_length = text_length() as u64;
-        if citations
-            .iter()
-            .any(|citation| citation.end.is_some_and(|end| end > text_length))
-        {
-            return Err(protocol_error(
-                "Chat Completions url_citation bounds exceeded the response text",
-            ));
+) {
+    if citations.is_empty() {
+        return;
+    }
+    let text_length = text_length() as u64;
+    for citation in citations {
+        let valid = matches!(
+            (citation.start, citation.end),
+            (Some(start), Some(end)) if start <= end && end <= text_length
+        );
+        if !valid {
+            citation.start = None;
+            citation.end = None;
         }
     }
-    Ok(())
 }
 
 fn opaque_content(
@@ -337,15 +416,36 @@ fn opaque_content(
     })
 }
 
+pub(super) fn synthesize_fallback_tool_call_id(
+    preferred_index: usize,
+    used_ids: &mut BTreeSet<String>,
+) -> String {
+    let mut candidate_index = preferred_index;
+    loop {
+        let candidate = format!("call_{candidate_index}");
+        if used_ids.insert(candidate.clone()) {
+            return candidate;
+        }
+        candidate_index = candidate_index.saturating_add(1);
+    }
+}
+
 fn decode_tool_call(
     call: ToolCallWire,
+    index: usize,
+    used_ids: &mut BTreeSet<String>,
     termination: &LanguageTermination,
 ) -> Result<Option<ToolCall>, Error> {
-    if call.kind != "function" || call.id.is_empty() || call.function.name.is_empty() {
+    if call.kind != "function" || call.function.name.is_empty() {
         return Err(protocol_error(
             "Chat Completions tool call identity or type was invalid",
         ));
     }
+    let call_id = if call.id.trim().is_empty() {
+        synthesize_fallback_tool_call_id(index, used_ids)
+    } else {
+        call.id
+    };
     if call.function.arguments.len() > DEFAULT_TOOL_INPUT_BYTE_LIMIT {
         return Err(Error::new(
             ErrorKind::ResponseLimit,
@@ -360,7 +460,7 @@ fn decode_tool_call(
     else {
         return Ok(None);
     };
-    ToolCall::local(call.id, call.function.name, arguments)
+    ToolCall::local(call_id, call.function.name, arguments)
         .map(Some)
         .map_err(|source| {
             Error::new(
@@ -376,6 +476,9 @@ pub(super) fn parse_tool_arguments(
     termination: &LanguageTermination,
     error_message: &'static str,
 ) -> Result<Option<Value>, Error> {
+    if arguments.trim().is_empty() {
+        return Ok(Some(Value::Object(Map::new())));
+    }
     match serde_json::from_str(arguments) {
         Ok(arguments) => Ok(Some(arguments)),
         Err(_) if output_token_limit_reached(termination) => Ok(None),
@@ -465,11 +568,35 @@ pub(crate) fn decode_usage(
     );
     validate_bounded_metadata(&provider)?;
     let mut usage = Usage::default();
+    let reasoning_tokens = completion_details.and_then(|details| details.reasoning_tokens);
+    let (output_tokens, total_tokens) = match dialect.reasoning_token_accounting() {
+        ReasoningTokenAccounting::ExcludedFromCompletion => {
+            let adjusted_output = match (wire.completion_tokens, reasoning_tokens) {
+                (Some(completion), Some(reasoning)) => completion.checked_add(reasoning),
+                (completion, _) => completion,
+            };
+            let adjusted_total = match (wire.total_tokens, reasoning_tokens) {
+                (Some(total), Some(reasoning))
+                    if wire
+                        .prompt_tokens
+                        .zip(wire.completion_tokens)
+                        .and_then(|(prompt, completion)| prompt.checked_add(completion))
+                        == Some(total) =>
+                {
+                    total.checked_add(reasoning)
+                }
+                (total, _) => total,
+            };
+            (adjusted_output, adjusted_total)
+        }
+        ReasoningTokenAccounting::IncludedInCompletion => {
+            (wire.completion_tokens, wire.total_tokens)
+        }
+    };
     usage.input_tokens = usage_value(wire.prompt_tokens);
-    usage.output_tokens = usage_value(wire.completion_tokens);
-    usage.total_tokens = usage_value(wire.total_tokens);
-    usage.reasoning_tokens =
-        usage_value(completion_details.and_then(|details| details.reasoning_tokens));
+    usage.output_tokens = usage_value(output_tokens);
+    usage.total_tokens = usage_value(total_tokens);
+    usage.reasoning_tokens = usage_value(reasoning_tokens);
     let standard_cache_read = prompt_details.and_then(|details| details.cached_tokens);
     let dialect_cache_read = dialect
         .cache_read_tokens_field()
@@ -607,14 +734,33 @@ fn validate_bounded_metadata(metadata: &BTreeMap<String, Value>) -> Result<(), E
             "Chat Completions provider metadata exceeded its field limit",
         ));
     }
-    let encoded = serde_json::to_vec(metadata).map_err(|source| {
-        Error::new(ErrorKind::Protocol, "provider metadata was not valid JSON").with_source(source)
-    })?;
-    if encoded.len() > MAX_PROVIDER_METADATA_BYTES {
-        return Err(Error::new(
-            ErrorKind::ResponseLimit,
-            "Chat Completions provider metadata exceeded its byte limit",
-        ));
+    let mut generic_bytes = 0usize;
+    let mut large_bytes = 0usize;
+    for (key, value) in metadata {
+        let entry_bytes = key.len()
+            + serde_json::to_vec(value)
+                .map_err(|source| {
+                    Error::new(ErrorKind::Protocol, "provider metadata was not valid JSON")
+                        .with_source(source)
+                })?
+                .len();
+        if matches!(key.as_str(), "audio" | "logprobs") {
+            large_bytes = large_bytes.saturating_add(entry_bytes);
+            if large_bytes > MAX_LARGE_METADATA_FIELD_BYTES {
+                return Err(Error::new(
+                    ErrorKind::ResponseLimit,
+                    "Chat Completions provider metadata exceeded its byte limit",
+                ));
+            }
+        } else {
+            generic_bytes = generic_bytes.saturating_add(entry_bytes);
+            if generic_bytes > MAX_PROVIDER_METADATA_BYTES {
+                return Err(Error::new(
+                    ErrorKind::ResponseLimit,
+                    "Chat Completions provider metadata exceeded its byte limit",
+                ));
+            }
+        }
     }
     Ok(())
 }
@@ -1096,5 +1242,156 @@ mod tests {
         .unwrap();
         assert_eq!(mapped.usage().cache_read_tokens, UsageValue::Known(7));
         assert_eq!(mapped.usage().cache_write_tokens, UsageValue::Known(3));
+    }
+
+    #[test]
+    fn handles_extra_content_empty_id_and_empty_arguments_with_scoped_replay() {
+        let model = ModelId::new("gemini-2.5-pro").unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": "chat-extra-1",
+            "model": model.as_str(),
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "content": null,
+                    "refusal": false,
+                    "tool_calls": [{
+                        "id": "",
+                        "type": "function",
+                        "function": {"name": "ping", "arguments": ""},
+                        "extra_content": {"google": {"thought_signature": "sig-abc"}}
+                    }]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }))
+        .unwrap();
+        let dialect = ChatCompletionsDialect::openai_compatible();
+        let response = decode_response(&scope(), &model, &body, &dialect).unwrap();
+        assert_eq!(
+            response.termination(),
+            &LanguageTermination::Completed(LanguageCompletionReason::ToolCalls)
+        );
+        let call = response
+            .content()
+            .iter()
+            .find_map(|part| match part {
+                ContentPart::ToolCall(call) => Some(call),
+                _ => None,
+            })
+            .expect("synthesized tool call");
+        assert_eq!(call.id(), "call_0");
+        assert_eq!(call.arguments(), &serde_json::json!({}));
+
+        let extra_item = response
+            .content()
+            .iter()
+            .find_map(|part| match part {
+                ContentPart::ProviderOpaque(item)
+                    if item.kind() == super::super::TOOL_CALL_EXTRA_CONTENT_OPAQUE_KIND =>
+                {
+                    Some(item)
+                }
+                _ => None,
+            })
+            .expect("preserved extra_content");
+        assert_eq!(extra_item.relations()[0].kind(), "call");
+        assert_eq!(extra_item.relations()[0].target_id(), "call_0");
+
+        let history = response.project_assistant_history().into_message().unwrap();
+        let replayed = super::super::encode_request(
+            &scope(),
+            &model,
+            &LanguageRequest::new(vec![history.clone()]),
+            false,
+            &dialect,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(
+            replayed["messages"][0]["tool_calls"][0]["extra_content"],
+            serde_json::json!({"google": {"thought_signature": "sig-abc"}})
+        );
+
+        let foreign = super::super::encode_request(
+            &minimax_scope(),
+            &model,
+            &LanguageRequest::new(vec![history]),
+            false,
+            &dialect,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(
+            foreign["messages"][0]["tool_calls"][0]
+                .get("extra_content")
+                .is_none()
+        );
+    }
+
+    #[test]
+    fn decodes_thinking_blocks_excluded_reasoning_tokens_cjk_citations_and_logprobs_audio() {
+        let model = ModelId::new("mistral-thinking").unwrap();
+        let body = serde_json::to_vec(&serde_json::json!({
+            "id": "chat-compat-1",
+            "model": model.as_str(),
+            "choices": [{
+                "index": 0,
+                "logprobs": {"content": [{"token": "你", "logprob": -0.1}]},
+                "message": {
+                    "role": "assistant",
+                    "refusal": false,
+                    "content": [
+                        {"type": "thinking", "thinking": [{"type": "text", "text": "reason"}]},
+                        {"type": "text", "text": "你好世界"}
+                    ],
+                    "audio": {"id": "audio_1", "data": "AAEC", "transcript": "你好世界"},
+                    "annotations": [{
+                        "type": "url_citation",
+                        "url_citation": {
+                            "url": "https://example.com/cjk",
+                            "title": "CJK",
+                            "start_index": 0,
+                            "end_index": 12
+                        }
+                    }]
+                },
+                "finish_reason": "stop"
+            }],
+            "usage": {
+                "prompt_tokens": 100,
+                "completion_tokens": 50,
+                "total_tokens": 150,
+                "completion_tokens_details": {"reasoning_tokens": 20}
+            }
+        }))
+        .unwrap();
+        let dialect = ChatCompletionsDialect::openai_compatible()
+            .with_reasoning_token_accounting(ReasoningTokenAccounting::ExcludedFromCompletion);
+        let response = decode_response(&scope(), &model, &body, &dialect).unwrap();
+        assert!(matches!(
+            response.content(),
+            [
+                ContentPart::Reasoning { text: r },
+                ContentPart::Text { text: t },
+                ContentPart::Citation(c)
+            ] if r == "reason"
+                && t == "你好世界"
+                && c.url() == Some("https://example.com/cjk")
+                && c.start.is_none()
+                && c.end.is_none()
+        ));
+        assert_eq!(response.usage().output_tokens, UsageValue::Known(70));
+        assert_eq!(response.usage().total_tokens, UsageValue::Known(170));
+        assert_eq!(response.usage().reasoning_tokens, UsageValue::Known(20));
+        assert_eq!(
+            response.provider_metadata()["openai"]["logprobs"]["content"][0]["token"],
+            "你"
+        );
+        assert_eq!(
+            response.provider_metadata()["openai"]["audio"]["id"],
+            "audio_1"
+        );
     }
 }

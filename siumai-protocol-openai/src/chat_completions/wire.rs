@@ -1,7 +1,59 @@
 use std::collections::BTreeMap;
+use std::fmt;
 
-use serde::Deserialize;
+use serde::de::{self, Visitor};
+use serde::{Deserialize, Deserializer};
 use serde_json::Value;
+
+#[derive(Debug, Clone, Deserialize)]
+#[serde(untagged)]
+pub(crate) enum WireMessageContent {
+    Text(String),
+    Parts(Vec<Value>),
+}
+
+fn deserialize_optional_refusal<'de, D>(deserializer: D) -> Result<Option<String>, D::Error>
+where
+    D: Deserializer<'de>,
+{
+    struct RefusalVisitor;
+
+    impl<'de> Visitor<'de> for RefusalVisitor {
+        type Value = Option<String>;
+
+        fn expecting(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+            formatter.write_str("a string, null, or false")
+        }
+
+        fn visit_none<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_unit<E: de::Error>(self) -> Result<Self::Value, E> {
+            Ok(None)
+        }
+
+        fn visit_bool<E: de::Error>(self, value: bool) -> Result<Self::Value, E> {
+            if !value {
+                Ok(None)
+            } else {
+                Err(de::Error::custom(
+                    "boolean true is not a valid refusal message",
+                ))
+            }
+        }
+
+        fn visit_str<E: de::Error>(self, value: &str) -> Result<Self::Value, E> {
+            Ok(Some(value.to_owned()))
+        }
+
+        fn visit_string<E: de::Error>(self, value: String) -> Result<Self::Value, E> {
+            Ok(Some(value))
+        }
+    }
+
+    deserializer.deserialize_any(RefusalVisitor)
+}
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ChatResponseWire {
@@ -19,11 +71,15 @@ pub(crate) struct ChoiceWire {
     pub index: u32,
     pub message: AssistantMessageWire,
     pub finish_reason: Option<String>,
+    #[serde(default)]
+    pub logprobs: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct AssistantMessageWire {
-    pub content: Option<Value>,
+    #[serde(default)]
+    pub content: Option<WireMessageContent>,
+    #[serde(default, deserialize_with = "deserialize_optional_refusal")]
     pub refusal: Option<String>,
     #[serde(default, deserialize_with = "crate::null_as_default")]
     pub tool_calls: Vec<ToolCallWire>,
@@ -33,10 +89,13 @@ pub(crate) struct AssistantMessageWire {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ToolCallWire {
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub id: String,
     #[serde(rename = "type")]
     pub kind: String,
     pub function: FunctionWire,
+    #[serde(default)]
+    pub extra_content: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]
@@ -94,11 +153,15 @@ pub(crate) struct StreamChoiceWire {
     pub delta: DeltaWire,
     pub finish_reason: Option<String>,
     pub usage: Option<UsageWire>,
+    #[serde(default)]
+    pub logprobs: Option<Value>,
 }
 
 #[derive(Debug, Default, Deserialize)]
 pub(crate) struct DeltaWire {
-    pub content: Option<String>,
+    #[serde(default)]
+    pub content: Option<WireMessageContent>,
+    #[serde(default, deserialize_with = "deserialize_optional_refusal")]
     pub refusal: Option<String>,
     #[serde(default, deserialize_with = "crate::null_as_default")]
     pub tool_calls: Vec<ToolCallDeltaWire>,
@@ -108,11 +171,14 @@ pub(crate) struct DeltaWire {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ToolCallDeltaWire {
-    pub index: u32,
+    #[serde(default)]
+    pub index: Option<u32>,
     pub id: Option<String>,
     #[serde(rename = "type")]
     pub kind: Option<String>,
     pub function: Option<FunctionDeltaWire>,
+    #[serde(default)]
+    pub extra_content: Option<Value>,
 }
 
 #[derive(Debug, Deserialize)]

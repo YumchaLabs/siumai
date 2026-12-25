@@ -1,23 +1,30 @@
 use std::sync::Arc;
 
+#[cfg(any(feature = "azure-openai", feature = "mistral"))]
 use http::{
     Method,
     header::{ACCEPT, HeaderValue},
 };
+#[cfg(any(feature = "azure-openai", feature = "mistral"))]
+use siumai_core::TranscriptionRequest;
 use siumai_core::{
     ApiModeId, CallOptions, Error, Model, ModelDescriptor, ModelFamily, ModelId, ModelOperation,
-    ProtocolId, ProviderOptionSelection, ProviderScope, TranscriptionRequest,
+    ProtocolId, ProviderOptionSelection, ProviderScope,
 };
+use siumai_transport::RequestTarget;
+#[cfg(any(feature = "azure-openai", feature = "mistral"))]
 use siumai_transport::{
-    MultipartPart, ProviderTransport, ReplaySafety, RequestBody, RequestBuildError, RequestHeaders,
-    RequestPlan, RequestTarget, ResponseHeaders, TransportResponse,
+    MultipartPart, RequestBody, RequestHeaders, RequestPlan, TransportResponse,
 };
+use siumai_transport::{ProviderTransport, ReplaySafety, RequestBuildError, ResponseHeaders};
 
 use crate::OpenAiCompatibleProvider;
 use crate::extension::v2::{
     DirectDecoder, DirectResponse, ExecutionContext, PreparedCall, PreparedJsonBody, execute_direct,
 };
-use siumai_compat_core::http::{model_error_context, openai};
+use siumai_compat_core::http::model_error_context;
+#[cfg(any(feature = "azure-openai", feature = "mistral"))]
+use siumai_compat_core::http::openai;
 
 const INVALID_REQUEST: &str = "preset model request violates the transport contract";
 const REJECTED_REQUEST: &str = "provider rejected the preset model request";
@@ -70,7 +77,7 @@ impl NativeModel {
         Ok(options)
     }
 
-    #[cfg(feature = "mistral")]
+    #[cfg(any(feature = "mistral", feature = "perplexity"))]
     pub(super) fn typed_options<T>(&self, call: &CallOptions) -> Result<T, Error>
     where
         T: serde::de::DeserializeOwned + siumai_core::TypedProviderOptions,
@@ -127,6 +134,7 @@ impl NativeModel {
         execute_direct(&self.transport, prepared, call).await
     }
 
+    #[cfg(any(feature = "azure-openai", feature = "mistral"))]
     pub(super) async fn post(
         &self,
         target: &'static str,
@@ -177,6 +185,7 @@ pub(super) fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
     headers.diagnostics().request_id().map(str::to_owned)
 }
 
+#[cfg(any(feature = "azure-openai", feature = "mistral"))]
 pub(super) fn mime_essence(media_type: &str) -> &str {
     media_type
         .split_once(';')
@@ -184,6 +193,7 @@ pub(super) fn mime_essence(media_type: &str) -> &str {
         .trim()
 }
 
+#[cfg(any(feature = "azure-openai", feature = "mistral"))]
 pub(super) fn audio_file(request: &TranscriptionRequest) -> Result<MultipartPart, Error> {
     let media_type = request.media_type().trim();
     let filename = match mime_essence(media_type).to_ascii_lowercase().as_str() {

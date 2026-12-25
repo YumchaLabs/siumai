@@ -8,6 +8,8 @@ mod models;
 mod options;
 mod profile;
 mod provider;
+#[cfg(feature = "streaming")]
+mod streaming;
 mod transcription;
 
 use http::StatusCode;
@@ -38,6 +40,10 @@ pub mod configured {
     pub use super::provider::{
         ElevenLabsConfigError, ElevenLabsProvider, ElevenLabsProviderBuilder,
     };
+    #[cfg(feature = "streaming")]
+    pub use super::streaming::{
+        ElevenLabsStreamingSpeechModel, ElevenLabsStreamingTranscriptionModel,
+    };
     pub use super::transcription::{
         ElevenLabsNumbersFormat, ElevenLabsTimestampGranularity, ElevenLabsTranscriptionFileFormat,
         ElevenLabsTranscriptionModel, ElevenLabsTranscriptionOptions,
@@ -55,3 +61,5 @@ pub use configured::{
     ElevenLabsPronunciationDictionaryLocator, ElevenLabsProvider, ElevenLabsProviderBuilder,
     ElevenLabsSpeechModel, ElevenLabsSpeechOptions, ElevenLabsVoiceSettings,
 };
+#[cfg(feature = "streaming")]
+pub use configured::{ElevenLabsStreamingSpeechModel, ElevenLabsStreamingTranscriptionModel};

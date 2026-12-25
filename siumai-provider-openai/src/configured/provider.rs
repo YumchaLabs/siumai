@@ -25,7 +25,9 @@ use siumai_core::{
     TranscriptionModel, TranscriptionModelProvider, TypedProviderOptions, VerificationDate,
     VerifiedFidelity, VerifiedNativeSupportClaim,
 };
-use siumai_protocol_openai::responses::{FunctionToolEncodingOptions, ResponsesWireDialect};
+use siumai_protocol_openai::responses::{
+    FunctionToolEncodingOptions, ResponsesWireDialect, SystemMessageMode,
+};
 #[cfg(any(
     test,
     feature = "openai-realtime",
@@ -51,14 +53,14 @@ use super::persistent_reasoning::take_typed_experimental;
 use super::profile::{OpenAiProfile, PROVIDER_ID};
 #[cfg(feature = "openai-realtime")]
 use super::realtime::{
-    OPENAI_REALTIME_TRANSLATION_SOURCE_URL, OPENAI_REALTIME_WEBSOCKET_SOURCE_URL,
-    OpenAiRealtimeConfig, OpenAiRealtimeConfigError, OpenAiRealtimeEndpoint,
-    OpenAiTranslationConfig,
+    OPENAI_REALTIME_TRANSCRIPTION_SOURCE_URL, OPENAI_REALTIME_TRANSLATION_SOURCE_URL,
+    OPENAI_REALTIME_WEBSOCKET_SOURCE_URL, OpenAiRealtimeConfig, OpenAiRealtimeConfigError,
+    OpenAiRealtimeEndpoint, OpenAiRealtimeTranscriptionConfig, OpenAiTranslationConfig,
 };
 #[cfg(feature = "openai-realtime")]
 use super::realtime_resource::OpenAiRealtimeResource;
 use super::resources::{
-    OpenAiBatches, OpenAiConversations, OpenAiFiles, OpenAiModels, OpenAiVectorStores,
+    OpenAiBatches, OpenAiConversations, OpenAiFiles, OpenAiModels, OpenAiSkills, OpenAiVectorStores,
 };
 use super::responses_input::ResponsesReplayOrigin;
 use super::responses_resource::OpenAiResponsesResource;
@@ -257,6 +259,11 @@ impl OpenAiProvider {
         OpenAiVectorStores::new(self.runtime.clone())
     }
 
+    /// Access the provider-owned Skills directory lifecycle.
+    pub fn skills(&self) -> OpenAiSkills {
+        OpenAiSkills::new(self.runtime.clone())
+    }
+
     /// Access provider-authenticated Realtime client-secret operations.
     #[cfg(feature = "openai-realtime")]
     pub fn realtime_resource(&self) -> OpenAiRealtimeResource {
@@ -309,6 +316,41 @@ impl OpenAiProvider {
         let mut config =
             OpenAiTranslationConfig::new(self.runtime.realtime_credential.clone(), model, endpoint)
                 .with_transport_limits(self.runtime.realtime_limits.clone());
+        if let Some(organization) = &self.runtime.realtime_organization {
+            config = config.with_organization(organization.clone());
+        }
+        if let Some(project) = &self.runtime.realtime_project {
+            config = config.with_project(project.clone());
+        }
+        if let Some(timeout) = self.runtime.realtime_connect_timeout {
+            config = config.with_connect_timeout(timeout);
+        }
+        if let Some(timeout) = self.runtime.realtime_session_timeout {
+            config = config.with_session_timeout(timeout);
+        }
+        if let Some(timeout) = self.runtime.realtime_io_timeout {
+            config = config.with_io_timeout(timeout);
+        }
+        Ok(config)
+    }
+
+    /// Create an experimental native Realtime Transcription configuration.
+    #[cfg(feature = "openai-realtime")]
+    pub fn realtime_transcription(
+        &self,
+        model: impl Into<String>,
+    ) -> Result<OpenAiRealtimeTranscriptionConfig, OpenAiRealtimeConfigError> {
+        let endpoint = self
+            .runtime
+            .realtime_transcription_endpoint
+            .clone()
+            .ok_or(OpenAiRealtimeConfigError::ExplicitEndpointRequiredForCustomProvider)?;
+        let mut config = OpenAiRealtimeTranscriptionConfig::new(
+            self.runtime.realtime_credential.clone(),
+            model,
+            endpoint,
+        )
+        .with_transport_limits(self.runtime.realtime_limits.clone());
         if let Some(organization) = &self.runtime.realtime_organization {
             config = config.with_organization(organization.clone());
         }
@@ -560,6 +602,8 @@ pub struct OpenAiProviderBuilder {
     #[cfg(feature = "openai-realtime")]
     translation_endpoint: Option<OpenAiRealtimeEndpoint>,
     #[cfg(feature = "openai-realtime")]
+    realtime_transcription_endpoint: Option<OpenAiRealtimeEndpoint>,
+    #[cfg(feature = "openai-realtime")]
     realtime_limits: TransportLimits,
     #[cfg(feature = "openai-realtime")]
     realtime_connect_timeout: Option<Duration>,
@@ -654,6 +698,8 @@ impl OpenAiProviderBuilder {
             #[cfg(feature = "openai-realtime")]
             translation_endpoint: None,
             #[cfg(feature = "openai-realtime")]
+            realtime_transcription_endpoint: None,
+            #[cfg(feature = "openai-realtime")]
             realtime_limits: TransportLimits::default(),
             #[cfg(feature = "openai-realtime")]
             realtime_connect_timeout: None,
@@ -726,6 +772,16 @@ impl OpenAiProviderBuilder {
     #[cfg(feature = "openai-realtime")]
     pub fn with_translation_endpoint(mut self, endpoint: OpenAiRealtimeEndpoint) -> Self {
         self.translation_endpoint = Some(endpoint);
+        self
+    }
+
+    /// Configure the credential audience for native Realtime Transcription.
+    #[cfg(feature = "openai-realtime")]
+    pub fn with_realtime_transcription_endpoint(
+        mut self,
+        endpoint: OpenAiRealtimeEndpoint,
+    ) -> Self {
+        self.realtime_transcription_endpoint = Some(endpoint);
         self
     }
 
@@ -945,6 +1001,10 @@ impl OpenAiProviderBuilder {
         let translation_endpoint = self
             .translation_endpoint
             .or_else(|| (!self.custom_endpoint).then(OpenAiRealtimeEndpoint::official));
+        #[cfg(feature = "openai-realtime")]
+        let realtime_transcription_endpoint = self
+            .realtime_transcription_endpoint
+            .or_else(|| realtime_endpoint.clone());
         let mut native_claims = Vec::new();
         if provider_verified_endpoint {
             native_claims.extend([
@@ -1033,6 +1093,19 @@ impl OpenAiProviderBuilder {
                 REALTIME_SUPPORT_VERIFIED_ON,
             )?);
         }
+        #[cfg(feature = "openai-realtime")]
+        if realtime_transcription_endpoint
+            .as_ref()
+            .is_some_and(OpenAiRealtimeEndpoint::is_official)
+        {
+            native_claims.push(native_support_claim(
+                "realtime-transcription",
+                NativeSurfaceKind::Session,
+                ApiStability::Experimental,
+                OPENAI_REALTIME_TRANSCRIPTION_SOURCE_URL,
+                REALTIME_SUPPORT_VERIFIED_ON,
+            )?);
+        }
         let support_manifest = Arc::new(ProviderSupportManifest::new(
             siumai_core::ProviderId::new(PROVIDER_ID)?,
             [profile.provider_profile().clone()],
@@ -1105,6 +1178,8 @@ impl OpenAiProviderBuilder {
                 realtime_endpoint,
                 #[cfg(feature = "openai-realtime")]
                 translation_endpoint,
+                #[cfg(feature = "openai-realtime")]
+                realtime_transcription_endpoint,
                 #[cfg(feature = "openai-realtime")]
                 realtime_limits,
                 #[cfg(feature = "openai-realtime")]
@@ -1191,6 +1266,8 @@ pub(crate) struct OpenAiRuntime {
     realtime_endpoint: Option<OpenAiRealtimeEndpoint>,
     #[cfg(feature = "openai-realtime")]
     translation_endpoint: Option<OpenAiRealtimeEndpoint>,
+    #[cfg(feature = "openai-realtime")]
+    realtime_transcription_endpoint: Option<OpenAiRealtimeEndpoint>,
     #[cfg(feature = "openai-realtime")]
     realtime_limits: TransportLimits,
     #[cfg(feature = "openai-realtime")]
@@ -1297,6 +1374,7 @@ pub(crate) struct OpenAiMergedOptions {
     pub(crate) wire: BTreeMap<String, Value>,
     pub(crate) native_tools: Vec<Value>,
     pub(crate) function_tools: BTreeMap<String, FunctionToolEncodingOptions>,
+    pub(crate) system_message_mode: Option<SystemMessageMode>,
 }
 
 impl OpenAiOptionMerger {
@@ -1406,15 +1484,20 @@ impl OpenAiOptionMerger {
     ) -> Result<OpenAiMergedOptions, ProviderOptionError> {
         self.validate_typed(&typed)?;
         let experimental = take_typed_experimental(&mut typed)?;
-        let (mut wire, native_tools, function_tools) = match self.mode {
+        let (mut wire, native_tools, function_tools, system_message_mode) = match self.mode {
             OptionMode::Responses => {
                 let options = deserialize_responses_options(&typed)?.into_request_options()?;
-                (options.wire, options.native_tools, options.function_tools)
+                (
+                    options.wire,
+                    options.native_tools,
+                    options.function_tools,
+                    options.system_message_mode,
+                )
             }
             OptionMode::ChatCompletions => {
                 let options = deserialize_options::<OpenAiChatCompletionsOptions>(&typed)?
                     .into_request_options()?;
-                (options.wire, Vec::new(), BTreeMap::new())
+                (options.wire, Vec::new(), BTreeMap::new(), None)
             }
         };
         if let Some(raw) = raw {
@@ -1441,6 +1524,7 @@ impl OpenAiOptionMerger {
             wire,
             native_tools,
             function_tools,
+            system_message_mode,
         })
     }
 }
@@ -1461,6 +1545,8 @@ const RESPONSES_OPTION_FIELDS: &[&str] = &[
     "safety_identifier",
     "service_tier",
     "store",
+    "stream_options",
+    "system_message_mode",
     "text_verbosity",
     "truncation",
     "user",
@@ -1491,7 +1577,7 @@ fn merge_typed_layer(base: &mut Map<String, Value>, higher: &Map<String, Value>)
     for (name, value) in higher {
         if matches!(
             name.as_str(),
-            "reasoning" | "prompt_cache_options" | "metadata"
+            "reasoning" | "prompt_cache_options" | "metadata" | "stream_options"
         ) && let (Some(Value::Object(base)), Value::Object(higher)) = (base.get_mut(name), value)
         {
             base.extend(higher.clone());
@@ -1533,6 +1619,10 @@ fn validate_raw_responses_wire_shape(wire: &Map<String, Value>) -> Result<(), Pr
     validate_array_field(wire, "context_management")?;
     validate_bool_field(wire, "parallel_tool_calls")?;
     validate_bool_field(wire, "store")?;
+    validate_object_field(wire, "stream_options")?;
+    if let Some(Value::Object(stream_options)) = wire.get("stream_options") {
+        validate_bool_field(stream_options, "include_obfuscation")?;
+    }
     validate_reasoning_field(wire)?;
 
     if wire

@@ -26,13 +26,16 @@ fn every_chunk_matches_the_v1_sse_schema() {
         json!({"type":"tool-output-denied","toolCallId":"call-1"}),
         json!({"type":"source-url","sourceId":"source-1","url":"https://example.test/article","title":"Article"}),
         json!({"type":"source-document","sourceId":"doc-1","mediaType":"application/pdf","title":"Report","filename":"report.pdf","providerMetadata":{"vendor":{"page":1}}}),
-        json!({"type":"file","url":"https://example.test/file","mediaType":"image/png"}),
+        json!({"type":"file","url":"https://example.test/file","mediaType":"image/png","filename":"diagram.png"}),
         json!({"type":"reasoning-file","url":"https://example.test/file","mediaType":"image/png"}),
         json!({"type":"custom","kind":"vendor.custom"}),
         json!({"type":"steering-message","id":"follow-up","parts":[{"type":"text","text":"Continue"}]}),
         json!({"type":"data-run_status","id":"run-1","data":{"step":1},"transient":true}),
+        json!({"type":"data-app.status","data":{"ok":true}}),
+        json!({"type":"data-ns:progress","data":{"pct":50}}),
         json!({"type":"message-metadata","messageMetadata":{"status":"ready"}}),
         json!({"type":"finish-step"}),
+        json!({"type":"finish-step","runningToolResults":[{"type":"tool-result","toolCallId":"call-1","toolName":"lookup","output":{"type":"text","value":"running"}}],"lateToolCallIds":["call-1"]}),
         json!({"type":"finish","finishReason":"tool-calls","messageMetadata":null}),
         json!({"type":"abort","reason":"cancelled"}),
         json!({"type":"error","errorText":"Stream failed"}),
@@ -51,7 +54,30 @@ fn every_chunk_matches_the_v1_sse_schema() {
 }
 
 #[test]
-fn data_chunk_identifiers_are_validated_in_both_directions() {
+fn data_chunk_identifiers_allow_dots_and_colons_and_reject_invalid_names() {
+    for valid in ["app.status", "ns:progress", "v1.app:step_2-ok"] {
+        let chunk = UiMessageChunk::Data {
+            data_type: valid.to_owned(),
+            id: None,
+            data: json!({"ok": true}),
+            transient: None,
+        };
+        let frame = encode_ui_message_chunk_sse(&chunk).unwrap();
+        let data = frame
+            .strip_prefix("data: ")
+            .unwrap()
+            .strip_suffix("\n\n")
+            .unwrap();
+        let wire: Value = serde_json::from_str(data).unwrap();
+        assert_eq!(wire["type"], format!("data-{valid}"));
+        assert_eq!(
+            serde_json::from_value::<UiMessageChunk>(wire.clone()).unwrap(),
+            chunk
+        );
+        let part: UiMessagePart = serde_json::from_value(wire).unwrap();
+        assert!(matches!(part, UiMessagePart::Data { data_type, .. } if data_type == valid));
+    }
+
     for invalid in ["", "bad name", "é", "bad\nname", &"a".repeat(65)] {
         let chunk = UiMessageChunk::Data {
             data_type: invalid.to_owned(),
@@ -68,11 +94,83 @@ fn data_chunk_identifiers_are_validated_in_both_directions() {
 }
 
 #[test]
+fn omitted_undefined_json_fields_default_to_null_and_input_streaming_preserves_raw_input() {
+    let chunk_cases = [
+        json!({"type": "tool-input-available", "toolCallId": "c1", "toolName": "lookup"}),
+        json!({"type": "tool-input-error", "toolCallId": "c2", "toolName": "lookup", "errorText": "bad"}),
+        json!({"type": "tool-output-available", "toolCallId": "c3"}),
+        json!({"type": "data-app.ping"}),
+        json!({"type": "message-metadata"}),
+    ];
+    for wire in chunk_cases {
+        let chunk: UiMessageChunk = serde_json::from_value(wire).unwrap();
+        match chunk {
+            UiMessageChunk::ToolInputAvailable { input, .. }
+            | UiMessageChunk::ToolInputError { input, .. } => assert_eq!(input, Value::Null),
+            UiMessageChunk::ToolOutputAvailable { output, .. } => assert_eq!(output, Value::Null),
+            UiMessageChunk::Data { data, .. } => assert_eq!(data, Value::Null),
+            UiMessageChunk::MessageMetadata { message_metadata } => {
+                assert_eq!(message_metadata, Value::Null)
+            }
+            other => panic!("unexpected chunk: {other:?}"),
+        }
+    }
+
+    let message: UiMessage = serde_json::from_value(json!({
+        "id": "m-undefined",
+        "role": "assistant",
+        "parts": [
+            {"type": "tool-lookup", "toolCallId": "s0", "state": "input-streaming"},
+            {"type": "tool-lookup", "toolCallId": "s1", "state": "input-streaming", "rawInput": "{\"city\":", "inputEncoding": "json"},
+            {"type": "tool-lookup", "toolCallId": "c1", "state": "input-available"},
+            {"type": "tool-lookup", "toolCallId": "c2", "state": "approval-requested", "approval": {"id": "a1"}},
+            {"type": "tool-lookup", "toolCallId": "c3", "state": "approval-responded", "approval": {"id": "a2", "approved": true}},
+            {"type": "tool-lookup", "toolCallId": "c4", "state": "output-available"},
+            {"type": "tool-lookup", "toolCallId": "c5", "state": "output-denied"},
+            {"type": "data-ns:empty"}
+        ]
+    }))
+    .unwrap();
+    assert!(matches!(
+        &message.parts[0],
+        UiMessagePart::Tool {
+            state: UiToolState::InputStreaming {
+                input: None,
+                raw_input: None,
+                input_encoding: None,
+            },
+            ..
+        }
+    ));
+    assert!(matches!(
+        &message.parts[1],
+        UiMessagePart::Tool {
+            state: UiToolState::InputStreaming {
+                raw_input: Some(raw),
+                input_encoding: Some(UiToolInputEncoding::Json),
+                ..
+            },
+            ..
+        } if raw == "{\"city\":"
+    ));
+    assert_eq!(
+        serde_json::to_value(&message.parts[1]).unwrap()["rawInput"],
+        "{\"city\":"
+    );
+    let converted = convert_ui_messages_to_model_messages(&[message]).unwrap();
+    assert_eq!(converted.len(), 2);
+}
+
+#[test]
 fn ui_file_chunks_accept_public_urls_and_inline_bytes_but_reject_credential_urls() {
-    let public = MediaPart::url("image/png", "https://example.test/image.png");
+    let public =
+        MediaPart::url("image/png", "https://example.test/image.png").with_name("image.png");
     assert!(matches!(
         super::run::file_chunk(&public, DEFAULT_SSE_EVENT_LIMIT_BYTES),
-        Ok(UiMessageChunk::File { .. })
+        Ok(UiMessageChunk::File {
+            filename: Some(ref name),
+            ..
+        }) if name == "image.png"
     ));
 
     let signed = MediaPart::url("image/png", "https://example.test/image.png?token=private");
@@ -174,27 +272,115 @@ fn tool_failures_and_chunk_debug_redact_payloads() {
         outcome,
     };
 
-    let failed = tool_result_chunk(&result(ToolOutcome::ExecutionFailed {
-        message: marker.to_owned(),
-        retryable: false,
-        details: Some(json!({"body": marker})),
-    }));
+    // By default (`send_tool_errors = false`), local tool failures stay masked even when retryable.
+    let default_masked = tool_result_chunk(
+        &result(ToolOutcome::ExecutionFailed {
+            message: format!("db failed: {marker}"),
+            retryable: true,
+            details: Some(json!({"body": marker})),
+        }),
+        None,
+        false,
+        DEFAULT_SSE_EVENT_LIMIT_BYTES,
+    )
+    .unwrap();
+    let default_json = serde_json::to_value(&default_masked).unwrap();
     assert_eq!(
-        serde_json::to_value(failed).unwrap(),
+        default_json,
         json!({"type": "tool-output-error", "toolCallId": "call-1", "errorText": "The tool execution failed."})
     );
+    assert!(!default_json.to_string().contains(marker));
+
+    // Explicit opt-in (`send_tool_errors = true`) exposes sanitized local tool error text.
+    let opted_in = tool_result_chunk(
+        &result(ToolOutcome::ExecutionFailed {
+            message: "choose a supported city\nnow".to_owned(),
+            retryable: false,
+            details: Some(json!({"body": marker})),
+        }),
+        None,
+        true,
+        DEFAULT_SSE_EVENT_LIMIT_BYTES,
+    )
+    .unwrap();
+    let opted_in_json = serde_json::to_value(&opted_in).unwrap();
     assert_eq!(
-        tool_result_chunk(&result(ToolOutcome::Denied {
-            reason: marker.to_owned()
-        })),
+        opted_in_json,
+        json!({"type": "tool-output-error", "toolCallId": "call-1", "errorText": "choose a supported city now"})
+    );
+    assert!(!opted_in_json.to_string().contains(marker));
+
+    // Provider-executed failures stay masked even when `send_tool_errors = true`.
+    let provider_failed = tool_result_chunk(
+        &result(ToolOutcome::ExecutionFailed {
+            message: format!("provider raw: {marker}"),
+            retryable: true,
+            details: None,
+        }),
+        Some(true),
+        true,
+        DEFAULT_SSE_EVENT_LIMIT_BYTES,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&provider_failed).unwrap(),
+        json!({
+            "type": "tool-output-error",
+            "toolCallId": "call-1",
+            "errorText": "The tool execution failed.",
+            "providerExecuted": true,
+        })
+    );
+
+    let blank_failed = tool_result_chunk(
+        &result(ToolOutcome::ExecutionFailed {
+            message: "   ".to_owned(),
+            retryable: false,
+            details: Some(json!({"body": marker})),
+        }),
+        Some(true),
+        true,
+        DEFAULT_SSE_EVENT_LIMIT_BYTES,
+    )
+    .unwrap();
+    assert_eq!(
+        serde_json::to_value(&blank_failed).unwrap(),
+        json!({
+            "type": "tool-output-error",
+            "toolCallId": "call-1",
+            "errorText": "The tool execution failed.",
+            "providerExecuted": true,
+        })
+    );
+
+    assert_eq!(
+        tool_result_chunk(
+            &result(ToolOutcome::Denied {
+                reason: marker.to_owned()
+            }),
+            None,
+            false,
+            DEFAULT_SSE_EVENT_LIMIT_BYTES,
+        )
+        .unwrap(),
         UiMessageChunk::ToolOutputDenied {
             tool_call_id: "call-1".to_owned()
         }
     );
-    let output = tool_result_chunk(&result(ToolOutcome::Success {
-        value: json!(marker),
-    }));
+    let output = tool_result_chunk(
+        &result(ToolOutcome::Success {
+            value: json!(marker),
+        }),
+        Some(true),
+        false,
+        DEFAULT_SSE_EVENT_LIMIT_BYTES,
+    )
+    .unwrap();
     assert_eq!(format!("{output:?}"), "ToolOutputAvailable");
+    assert_eq!(
+        serde_json::to_value(&output).unwrap()["providerExecuted"],
+        true
+    );
     let approval = UiMessageChunk::ToolApprovalRequest {
         approval_id: "approval-1".to_owned(),
         tool_call_id: "call-1".to_owned(),
@@ -209,6 +395,145 @@ fn tool_failures_and_chunk_debug_redact_payloads() {
         format!("{:?}", UiMessageChunk::Abort { reason: None }),
         "Abort"
     );
+}
+
+#[test]
+fn multimodal_tool_outcome_parts_project_to_bounded_ui_output() {
+    let result = ToolResult {
+        call_id: "call-mm".to_owned(),
+        name: "render_chart".to_owned(),
+        outcome: ToolOutcome::Parts {
+            parts: vec![
+                ToolResultPart::text("Chart ready"),
+                ToolResultPart::media(
+                    MediaPart::bytes("image/png", bytes::Bytes::from_static(b"png"))
+                        .with_name("chart.png"),
+                ),
+                ToolResultPart::media(MediaPart::url(
+                    "application/pdf",
+                    "https://cdn.example.test/report.pdf",
+                )),
+                ToolResultPart::json(json!({"series": 2})),
+            ],
+        },
+    };
+    let chunk =
+        tool_result_chunk(&result, Some(true), false, DEFAULT_SSE_EVENT_LIMIT_BYTES).unwrap();
+    assert_eq!(
+        serde_json::to_value(&chunk).unwrap(),
+        json!({
+            "type": "tool-output-available",
+            "toolCallId": "call-mm",
+            "providerExecuted": true,
+            "output": [
+                {"type": "text", "text": "Chart ready"},
+                {"type": "file", "mediaType": "image/png", "url": "data:image/png;base64,cG5n", "filename": "chart.png"},
+                {"type": "file", "mediaType": "application/pdf", "url": "https://cdn.example.test/report.pdf"},
+                {"type": "json", "value": {"series": 2}}
+            ]
+        })
+    );
+
+    for blocked_url in [
+        "https://cdn.example.test/chart.png?sig=PRIVATE",
+        "https://localhost/internal.png",
+        "https://127.0.0.1/secret.png",
+        "https://169.254.169.254/latest/meta-data",
+        "https://100.64.0.1/cgnat.png",
+        "https://10.0.0.5/private.png",
+        "https://[::ffff:127.0.0.1]/mapped.png",
+        "https://cdn.example.test\\@evil.test/x.png",
+    ] {
+        let blocked = ToolResult {
+            call_id: "call-bad-url".to_owned(),
+            name: "render_chart".to_owned(),
+            outcome: ToolOutcome::Parts {
+                parts: vec![ToolResultPart::media(MediaPart::url(
+                    "image/png",
+                    blocked_url,
+                ))],
+            },
+        };
+        assert!(
+            tool_result_chunk(&blocked, None, false, DEFAULT_SSE_EVENT_LIMIT_BYTES).is_err(),
+            "expected blocked file URL: {blocked_url}"
+        );
+    }
+}
+
+#[test]
+fn provider_executed_tool_parts_on_turn_one_convert_cleanly_on_turn_two() {
+    let history: Vec<UiMessage> = serde_json::from_value(json!([
+        {"id": "u1", "role": "user", "parts": [{"type": "text", "text": "Latest Rust news?"}]},
+        {"id": "a1", "role": "assistant", "parts": [
+            {
+                "type": "tool-web_search_preview",
+                "toolCallId": "srvtoolu_1",
+                "providerExecuted": true,
+                "state": "output-available",
+                "input": {"query": "Rust 2026"},
+                "output": {"hits": 3}
+            },
+            {
+                "type": "dynamic-tool",
+                "toolName": "google.search",
+                "toolCallId": "srvtoolu_2",
+                "providerExecuted": true,
+                "state": "output-error",
+                "errorText": "rate limited"
+            },
+            {
+                "type": "tool-lookup",
+                "toolCallId": "local-1",
+                "providerExecuted": false,
+                "state": "output-available",
+                "input": {"city": "Oslo"},
+                "output": {"temp": 12}
+            },
+            {"type": "text", "text": "Here is the summary."}
+        ]},
+        {"id": "u2", "role": "user", "parts": [{"type": "text", "text": "Tell me more."}]}
+    ]))
+    .unwrap();
+
+    let converted = convert_ui_messages_to_model_messages(&history).unwrap();
+    assert_eq!(
+        converted.iter().map(Message::role).collect::<Vec<_>>(),
+        [
+            MessageRole::User,
+            MessageRole::Assistant,
+            MessageRole::Tool,
+            MessageRole::User,
+        ]
+    );
+    // Assistant message preserves the local tool call + text and omits provider-executed calls.
+    assert_eq!(converted[1].content().len(), 2);
+    assert!(matches!(
+        converted[1].content()[0].content(),
+        ContentPart::ToolCall(call) if call.id() == "local-1"
+    ));
+    assert_eq!(
+        converted[1].content()[1].content(),
+        &ContentPart::Text {
+            text: "Here is the summary.".to_owned()
+        }
+    );
+    assert_eq!(converted[2].content().len(), 1);
+    assert!(matches!(
+        converted[2].content()[0].content(),
+        ContentPart::ToolResult(result) if result.call_id == "local-1"
+    ));
+
+    // Hosted-tool-only assistant message (no text) produces no empty invalid message.
+    let hosted_only: Vec<UiMessage> = serde_json::from_value(json!([
+        {"id": "a-only", "role": "assistant", "parts": [
+            {"type": "tool-web_search", "toolCallId": "ws-1", "providerExecuted": true, "state": "input-available", "input": {"q": "test"}}
+        ]},
+        {"id": "u-next", "role": "user", "parts": [{"type": "text", "text": "Continue"}]}
+    ]))
+    .unwrap();
+    let converted_only = convert_ui_messages_to_model_messages(&hosted_only).unwrap();
+    assert_eq!(converted_only, [Message::user("Continue")]);
 }
 
 #[test]
@@ -310,7 +635,6 @@ fn invalid_ui_history_is_rejected_without_echoing_input() {
         json!({"id":"u", "role":"user", "parts":[]}),
         json!({"id":"u", "role":"user", "parts":[{"type":"reasoning", "text":marker}]}),
         json!({"id":"u", "role":"user", "parts":[{"type":"file", "mediaType":"image/png", "url":"relative.png"}]}),
-        json!({"id":"a", "role":"assistant", "parts":[{"type":"tool-lookup", "toolCallId":"c", "providerExecuted":true, "state":"input-available", "input":marker}]}),
         json!({"id":"a", "role":"assistant", "parts":[{"type":"tool-in valid", "toolCallId":"c", "state":"input-available", "input":marker}]}),
     ];
     for invalid in invalid_messages {

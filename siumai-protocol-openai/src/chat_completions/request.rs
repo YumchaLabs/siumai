@@ -5,14 +5,17 @@ use base64::Engine;
 use serde_json::{Map, Value, json};
 use siumai_core::{
     ContentPart, Error, ErrorKind, LanguageRequest, MediaData, Message, MessageRole, ModelId,
-    ProviderScope, ToolChoice, ToolOutcome,
+    ProviderScope, ToolChoice, ToolOutcome, ToolResultPart,
 };
 
 use crate::inbound::{AssistantRefusal, FunctionToolStrict};
 use crate::{NoPromptCacheAnnotations, PromptCacheAnnotationResolver};
 
 use super::ChatCompletionsDialect;
-use super::reasoning::replay_reasoning_details;
+use super::dialect::ContentThinkingMode;
+use super::reasoning::{
+    TOOL_CALL_EXTRA_CONTENT_OPAQUE_KIND, replay_reasoning_details, replay_tool_call_extra_content,
+};
 
 pub const CHAT_COMPLETIONS_TARGET: &str = "chat/completions";
 
@@ -28,6 +31,8 @@ const PROTECTED_FIELDS: &[&str] = &[
     "max_completion_tokens",
     "temperature",
     "top_p",
+    "presence_penalty",
+    "frequency_penalty",
     "stop",
     "seed",
     "n",
@@ -156,6 +161,21 @@ pub fn encode_request_with_options_and_resolver(
     if let Some(value) = request.generation.top_p {
         body.insert("top_p".to_string(), Value::from(value));
     }
+    if let Some(value) = request.generation.top_k {
+        if !dialect.supports_top_k() {
+            return Err(Error::new(
+                ErrorKind::Unsupported,
+                "selected Chat Completions dialect does not support top_k",
+            ));
+        }
+        body.insert("top_k".to_string(), Value::from(value));
+    }
+    if let Some(value) = request.generation.presence_penalty {
+        body.insert("presence_penalty".to_string(), Value::from(value));
+    }
+    if let Some(value) = request.generation.frequency_penalty {
+        body.insert("frequency_penalty".to_string(), Value::from(value));
+    }
     if let Some(reasoning) = request.generation.reasoning
         && !options.extra.contains_key("reasoning_effort")
     {
@@ -199,7 +219,10 @@ pub fn encode_request_with_options_and_resolver(
                         .with_source(source)
                     })?
                     .map(|annotation| annotation.strict);
-                if let Some(strict) = annotated_strict.or(dialect.function_tool_strict()) {
+                if let Some(strict) = annotated_strict
+                    .or(tool.strict())
+                    .or(dialect.function_tool_strict())
+                {
                     function.insert("strict".to_string(), Value::Bool(strict));
                 }
                 Ok(json!({
@@ -229,7 +252,9 @@ pub fn encode_request_with_options_and_resolver(
     }
 
     for (name, value) in &options.extra {
-        if is_protected_option_field(name) {
+        if is_protected_option_field(name)
+            || (name == "top_k" && request.generation.top_k.is_some())
+        {
             return Err(Error::new(
                 ErrorKind::InvalidInput,
                 "provider options attempted to override a canonical Chat Completions field",
@@ -250,7 +275,7 @@ fn encode_messages(
     let mut encoded = Vec::with_capacity(messages.len());
     for message in messages {
         if message.role() == MessageRole::Tool {
-            encode_tool_results(message, &mut encoded, resolver)?;
+            encode_tool_results(message, dialect, &mut encoded, resolver)?;
         } else {
             encoded.push(encode_message(scope, model, message, dialect, resolver)?);
         }
@@ -288,11 +313,12 @@ fn encode_message(
 
     let mut text = Vec::new();
     let mut content_blocks = Vec::new();
-    let mut has_media = false;
+    let mut has_structured_content = false;
     let mut refusal = None::<String>;
     let mut reasoning = Vec::new();
     let mut reasoning_details = None;
-    let mut tool_calls = Vec::new();
+    let mut tool_calls: Vec<(String, Map<String, Value>)> = Vec::new();
+    let mut tool_call_extra_contents: BTreeMap<String, Value> = BTreeMap::new();
     for part in message.content() {
         let prompt_cache_breakpoint = resolver
             .resolve_content(part.annotations())?
@@ -338,8 +364,24 @@ fn encode_message(
                             != crate::chat_completions::ChatCompletionsAudioInput::Disabled
                             && value.media_type.starts_with("audio/"))) =>
             {
-                has_media = true;
+                has_structured_content = true;
                 content_blocks.push((encode_media(value, dialect)?, prompt_cache_breakpoint));
+            }
+            ContentPart::Reasoning { text: value }
+                if message_role == MessageRole::Assistant
+                    && dialect.content_thinking_mode()
+                        == ContentThinkingMode::MistralContentBlocks =>
+            {
+                reject_prompt_cache_breakpoint(prompt_cache_breakpoint)?;
+                has_structured_content = true;
+                content_blocks.push((
+                    json!({
+                        "type": "thinking",
+                        "thinking": [{ "type": "text", "text": value }],
+                        "closed": true,
+                    }),
+                    false,
+                ));
             }
             ContentPart::Reasoning { .. }
                 if message_role == MessageRole::Assistant && dialect.omits_reasoning_input() =>
@@ -355,6 +397,18 @@ fn encode_message(
             }
             ContentPart::ProviderOpaque(item) if message_role == MessageRole::Assistant => {
                 reject_prompt_cache_breakpoint(prompt_cache_breakpoint)?;
+                if item.kind() == TOOL_CALL_EXTRA_CONTENT_OPAQUE_KIND {
+                    if let Some((call_id, value)) =
+                        replay_tool_call_extra_content(scope, model, item)?
+                        && tool_call_extra_contents.insert(call_id, value).is_some()
+                    {
+                        return Err(Error::new(
+                            ErrorKind::InvalidInput,
+                            "assistant history contained duplicate tool_call extra_content",
+                        ));
+                    }
+                    continue;
+                }
                 if dialect.reasoning_details_field().is_none() {
                     return Err(Error::new(
                         ErrorKind::Unsupported,
@@ -371,15 +425,18 @@ fn encode_message(
             }
             ContentPart::ToolCall(call) if message_role == MessageRole::Assistant => {
                 reject_prompt_cache_breakpoint(prompt_cache_breakpoint)?;
-                tool_calls.push(json!({
-                    "id": call.id(),
-                    "type": "function",
-                    "function": {
+                let mut entry = Map::new();
+                entry.insert("id".to_string(), Value::String(call.id().to_string()));
+                entry.insert("type".to_string(), Value::String("function".to_string()));
+                entry.insert(
+                    "function".to_string(),
+                    json!({
                         "name": call.name(),
                         "arguments": serde_json::to_string(call.arguments())
                             .map_err(json_encode_error)?,
-                    }
-                }));
+                    }),
+                );
+                tool_calls.push((call.id().to_string(), entry));
             }
             _ => {
                 reject_prompt_cache_breakpoint(prompt_cache_breakpoint)?;
@@ -397,7 +454,7 @@ fn encode_message(
         object.insert("refusal".to_string(), Value::String(refusal));
     }
     let has_breakpoints = content_blocks.iter().any(|(_, marked)| *marked);
-    if !has_media && !has_breakpoints {
+    if !has_structured_content && !has_breakpoints {
         object.insert("content".to_string(), Value::String(text.concat()));
     } else {
         let mut content = Vec::with_capacity(content_blocks.len());
@@ -419,7 +476,16 @@ fn encode_message(
         object.insert(field.to_string(), value);
     }
     if !tool_calls.is_empty() {
-        object.insert("tool_calls".to_string(), Value::Array(tool_calls));
+        let encoded_calls = tool_calls
+            .into_iter()
+            .map(|(call_id, mut entry)| {
+                if let Some(extra_content) = tool_call_extra_contents.remove(&call_id) {
+                    entry.insert("extra_content".to_string(), extra_content);
+                }
+                Value::Object(entry)
+            })
+            .collect();
+        object.insert("tool_calls".to_string(), Value::Array(encoded_calls));
     }
     Ok(Value::Object(object))
 }
@@ -516,6 +582,7 @@ fn encode_audio_media(
 
 fn encode_tool_results(
     message: &Message,
+    dialect: &ChatCompletionsDialect,
     output: &mut Vec<Value>,
     resolver: &dyn PromptCacheAnnotationResolver,
 ) -> Result<(), Error> {
@@ -537,10 +604,12 @@ fn encode_tool_results(
             ));
         };
         let content = match &result.outcome {
-            ToolOutcome::Success { value } => serde_json::to_string(value),
-            outcome => serde_json::to_string(outcome),
-        }
-        .map_err(json_encode_error)?;
+            ToolOutcome::Success { value } => {
+                Value::String(serde_json::to_string(value).map_err(json_encode_error)?)
+            }
+            ToolOutcome::Parts { parts } => encode_tool_result_parts(parts, dialect)?,
+            outcome => Value::String(serde_json::to_string(outcome).map_err(json_encode_error)?),
+        };
         output.push(json!({
             "role": "tool",
             "tool_call_id": result.call_id,
@@ -549,6 +618,68 @@ fn encode_tool_results(
         }));
     }
     Ok(())
+}
+
+fn encode_tool_result_parts(
+    parts: &[ToolResultPart],
+    dialect: &ChatCompletionsDialect,
+) -> Result<Value, Error> {
+    if dialect.supports_multipart_tool_results() {
+        let mut encoded = Vec::with_capacity(parts.len());
+        for part in parts {
+            match part {
+                ToolResultPart::Text { text } => {
+                    encoded.push(json!({ "type": "text", "text": text }));
+                }
+                ToolResultPart::Json { value } => {
+                    encoded.push(json!({
+                        "type": "text",
+                        "text": serde_json::to_string(value).map_err(json_encode_error)?,
+                    }));
+                }
+                ToolResultPart::Media(media)
+                    if media.media_type.starts_with("image/")
+                        || (dialect.supports_video_input()
+                            && media.media_type.starts_with("video/"))
+                        || (dialect.audio_input()
+                            != crate::chat_completions::ChatCompletionsAudioInput::Disabled
+                            && media.media_type.starts_with("audio/")) =>
+                {
+                    encoded.push(encode_media(media, dialect)?);
+                }
+                _ => {
+                    return Err(Error::new(
+                        ErrorKind::Unsupported,
+                        "selected Chat Completions dialect does not support this tool result media part",
+                    ));
+                }
+            }
+        }
+        return Ok(Value::Array(encoded));
+    }
+
+    let mut segments = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            ToolResultPart::Text { text } => segments.push(text.clone()),
+            ToolResultPart::Json { value } => {
+                segments.push(serde_json::to_string(value).map_err(json_encode_error)?);
+            }
+            ToolResultPart::Media(_) => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "selected Chat Completions dialect does not support multimodal tool result media",
+                ));
+            }
+            _ => {
+                return Err(Error::new(
+                    ErrorKind::Unsupported,
+                    "selected Chat Completions dialect does not support this tool result part",
+                ));
+            }
+        }
+    }
+    Ok(Value::String(segments.join("\n")))
 }
 
 fn apply_prompt_cache_breakpoint(block: &mut Value, enabled: bool) -> Result<(), Error> {
@@ -691,10 +822,7 @@ mod tests {
                 }),
             ],
         )])
-        .with_generation(GenerationConfig {
-            max_output_tokens: Some(100),
-            ..GenerationConfig::default()
-        });
+        .with_generation(GenerationConfig::default().with_max_output_tokens(100));
         let body = encode_request(
             &scope(),
             &ModelId::new("future:model").unwrap(),
@@ -922,6 +1050,150 @@ mod tests {
                         "format": "wav"
                     }
                 }
+            ])
+        );
+    }
+
+    #[test]
+    fn wires_tool_strict_generation_controls_and_multipart_tool_outcomes() {
+        let tool = siumai_core::ToolSpec::new(
+            "lookup",
+            Some("Lookup item".to_string()),
+            json!({"type": "object", "properties": {"q": {"type": "string"}}}),
+        )
+        .unwrap()
+        .with_strict(true);
+
+        let mut request = LanguageRequest::new(vec![
+            Message::user("inspect"),
+            Message::tool_result(siumai_core::ToolResult {
+                call_id: "call_1".to_string(),
+                name: "lookup".to_string(),
+                outcome: ToolOutcome::Parts {
+                    parts: vec![
+                        ToolResultPart::text("summary"),
+                        ToolResultPart::json(json!({"ok": true})),
+                        ToolResultPart::media(MediaPart::url(
+                            "image/png",
+                            "https://example.com/chart.png",
+                        )),
+                    ],
+                },
+            }),
+        ])
+        .with_tools(vec![tool])
+        .with_generation(
+            GenerationConfig::default()
+                .with_top_k(16)
+                .with_presence_penalty(0.5)
+                .with_frequency_penalty(-0.25),
+        );
+
+        let generic = ChatCompletionsDialect::generic();
+        let err = encode_request(
+            &scope(),
+            &ModelId::new("gpt-5.6").unwrap(),
+            &request,
+            false,
+            &generic,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Unsupported);
+
+        let enabled = ChatCompletionsDialect::generic()
+            .with_top_k(true)
+            .with_multipart_tool_results(true);
+        let body = encode_request(
+            &scope(),
+            &ModelId::new("compat-model").unwrap(),
+            &request,
+            false,
+            &enabled,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(body["top_k"], 16);
+        assert_eq!(body["presence_penalty"], 0.5);
+        assert_eq!(body["frequency_penalty"], -0.25);
+        assert_eq!(body["tools"][0]["function"]["strict"], true);
+        assert_eq!(
+            body["messages"][1]["content"],
+            json!([
+                {"type": "text", "text": "summary"},
+                {"type": "text", "text": "{\"ok\":true}"},
+                {"type": "image_url", "image_url": {"url": "https://example.com/chart.png"}}
+            ])
+        );
+
+        request.generation.top_k = None;
+        let media_err = encode_request(
+            &scope(),
+            &ModelId::new("gpt-5.6").unwrap(),
+            &request,
+            false,
+            &generic,
+            &BTreeMap::new(),
+        )
+        .unwrap_err();
+        assert_eq!(media_err.kind(), ErrorKind::Unsupported);
+
+        let text_only = LanguageRequest::new(vec![Message::tool_result(siumai_core::ToolResult {
+            call_id: "call_1".to_string(),
+            name: "lookup".to_string(),
+            outcome: ToolOutcome::Parts {
+                parts: vec![
+                    ToolResultPart::text("line1"),
+                    ToolResultPart::json(json!({"n": 2})),
+                ],
+            },
+        })]);
+        let projected = encode_request(
+            &scope(),
+            &ModelId::new("gpt-5.6").unwrap(),
+            &text_only,
+            false,
+            &generic,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert_eq!(projected["messages"][0]["content"], "line1\n{\"n\":2}");
+    }
+
+    #[test]
+    fn mistral_content_blocks_mode_replays_assistant_reasoning_as_thinking_parts() {
+        let dialect = ChatCompletionsDialect::openai_compatible()
+            .with_content_thinking_mode(ContentThinkingMode::MistralContentBlocks);
+        let request = LanguageRequest::new(vec![Message::new(
+            MessageRole::Assistant,
+            [
+                ContentPart::Reasoning {
+                    text: "plan step".to_string(),
+                },
+                ContentPart::Text {
+                    text: "final answer".to_string(),
+                },
+            ],
+        )]);
+        let body = encode_request(
+            &scope(),
+            &ModelId::new("magistral-medium").unwrap(),
+            &request,
+            false,
+            &dialect,
+            &BTreeMap::new(),
+        )
+        .unwrap();
+        assert!(body["messages"][0].get("reasoning_content").is_none());
+        assert_eq!(
+            body["messages"][0]["content"],
+            json!([
+                {
+                    "type": "thinking",
+                    "thinking": [{"type": "text", "text": "plan step"}],
+                    "closed": true
+                },
+                {"type": "text", "text": "final answer"}
             ])
         );
     }

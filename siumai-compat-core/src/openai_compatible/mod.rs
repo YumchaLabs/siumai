@@ -13,14 +13,16 @@ use siumai_transport::EndpointConfig;
 
 pub use siumai_protocol_openai::chat_completions::{
     ChatCompletionsAudioInput, ChatCompletionsDialect, ChatCompletionsStreamEndPolicy,
-    DialectError, MaxOutputTokensField, WireFieldName,
+    ContentThinkingMode, DialectError, MaxOutputTokensField, ReasoningTokenAccounting,
+    WireFieldName,
 };
 
 pub use configured::{
     BearerCredential, CredentialRequest, CredentialSourceError, DynamicCredentialSource,
     OpenAiCompatibleApiMode, OpenAiCompatibleConfigError, OpenAiCompatibleCredential,
-    OpenAiCompatibleLanguageModel, OpenAiCompatibleProfile, OpenAiCompatibleProvider,
-    OpenAiCompatibleProviderBuilder, ResponsesWireDialect,
+    OpenAiCompatibleEmbeddingModel, OpenAiCompatibleImageModel, OpenAiCompatibleLanguageModel,
+    OpenAiCompatibleProfile, OpenAiCompatibleProvider, OpenAiCompatibleProviderBuilder,
+    ResponsesWireDialect,
 };
 
 #[doc(hidden)]

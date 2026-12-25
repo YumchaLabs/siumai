@@ -18,7 +18,7 @@ For example, `ollama("llama3.3")` reads the optional Ollama environment settings
 | `lmstudio` | `lmstudio` | Optional `LMSTUDIO_BASE_URL` and `LMSTUDIO_API_KEY`. Default loopback port `1234`. |
 | `vllm` | `vllm` | Optional `VLLM_BASE_URL` and `VLLM_API_KEY`. Default loopback port `8000`. |
 | `openrouter` | `openrouter` | `OPENROUTER_API_KEY` |
-| `azure-openai` | `azure_openai` | `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY` |
+| `azure-openai` | `azure_openai` | `AZURE_OPENAI_ENDPOINT` and `AZURE_OPENAI_API_KEY` (or explicit Entra ID token provider) |
 | `mistral` | `mistral` | `MISTRAL_API_KEY` |
 | `together` | `together` | `TOGETHER_API_KEY`. Default base `https://api.together.ai/v1`. |
 | `fireworks` | `fireworks` | `FIREWORKS_API_KEY` |
@@ -41,13 +41,21 @@ Pass the Azure deployment name as the model ID. A resource origin or `/openai` n
 | Language | `azure_openai` | Chat Completions at `/openai/v1/chat/completions` by default. Select Responses at `/openai/v1/responses` with `AzureOpenAiProvider::language_model_with_mode(OpenAiCompatibleApiMode::Responses, deployment)`. |
 | Embedding | `azure_openai::embedding` | Text embeddings at `/openai/v1/embeddings`. |
 | Image | `azure_openai::image` | Buffered generation at `/openai/v1/images/generations`. |
-| Speech | `azure_openai::speech` | Buffered synthesis at `/openai/v1/audio/speech` with an explicit voice. |
+| Speech | `azure_openai::speech` | Buffered synthesis at `/openai/v1/audio/speech` with an explicit voice and optional `SpeechRequest::instructions`. |
 | Transcription | `azure_openai::transcription` | Final-result multipart transcription at `/openai/v1/audio/transcriptions`. |
+
+`AzureOpenAiProviderBuilder` accepts API keys (`with_api_key`), static Microsoft Entra ID bearer
+tokens (`with_bearer_token` or `AzureCredential::bearer_credential`), or a refreshable
+`Arc<dyn AzureTokenProvider>` via `with_token_provider` (or `with_credential(AzureCredential::token_provider(...))`)
+with automatic single-flight refresh on `401 Unauthorized`. `with_endpoint` accepts `AzureEndpoint`,
+so callers can pass either a URL string or a pre-validated `EndpointConfig` for private/LAN/Tailscale
+gateways.
 
 A legacy `/openai/deployments/{deployment}` base binds every handle to the path's deployment and
 uses Chat Completions for Language. When the URL omits `api-version`, Siumai supplies `2024-10-21`.
-That version supports Chat Completions, Embedding, Image, and Transcription in this preset. For
-legacy Speech, specify a version that serves the operation, such as `2025-04-01-preview`.
+That version supports Chat Completions, Embedding, Image, and Transcription in this preset. Legacy
+Speech is enabled whenever the deployment URL declares an `api-version` dated `2025-04-01` or later
+(such as `2025-04-01-preview`).
 [Azure v1 lifecycle](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/api-version-lifecycle) ·
 [Responses](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/how-to/responses) ·
 [v1 media](https://learn.microsoft.com/en-us/azure/ai-foundry/openai/reference-preview-latest) ·
@@ -58,37 +66,42 @@ legacy Speech, specify a version that serves the operation, such as `2025-04-01-
 
 | Family | Facade selector | Wire operation and typed options |
 |---|---|---|
-| Language | `mistral` | `/v1/chat/completions`. `MistralOptions` exposes `safe_prompt`, parallel tool calls, structured output strictness, reasoning effort, and `prompt_mode`. Model hints (`siumai::providers::mistral::models`) include `mistral-5-flash`, `mistral-5-nano`, and `mistral-large-4` (checked 2026-12-21). [Chat API](https://docs.mistral.ai/api/endpoint/chat) · [Models](https://docs.mistral.ai/models/) |
+| Language | `mistral` | `/v1/chat/completions` with `ContentThinkingMode::MistralContentBlocks` enabled by default for decoding and replaying Mistral `thinking` content blocks. `MistralOptions` exposes `safe_prompt`, parallel tool calls, structured output strictness, reasoning effort, and `prompt_mode`. Model hints (`siumai::providers::mistral::models`) include `mistral-5-flash`, `mistral-5-nano`, and `mistral-large-4` (checked 2026-12-21). [Chat API](https://docs.mistral.ai/api/endpoint/chat) · [Models](https://docs.mistral.ai/models/) |
 | Embedding | `mistral::embedding` | `/v1/embeddings`. Set dimensions through `EmbeddingRequest::with_dimensions` and precision through `MistralEmbeddingOptions::output_dtype`. Binary and unsigned binary vectors require explicit dimensions and decode to one component per dimension. [Embeddings API](https://docs.mistral.ai/api/endpoint/embeddings) |
 | Transcription | `mistral::transcription` | `/v1/audio/transcriptions`. The final-result adapter uses multipart audio and accepts `MistralTranscriptionOptions::segment_timestamps`. [Transcription API](https://docs.mistral.ai/api/endpoint/audio/transcriptions) |
 
-## OpenRouter and Perplexity call options
+## OpenRouter and Perplexity
 
 Bind `OpenRouterOptions` to the OpenRouter Chat Completions handle with
 `CallOptions::with_provider_options_for`. It carries typed provider preferences for order,
-fallback, filters, and price ceilings, plus transforms, alternative models, route, reasoning, and
-usage reporting. The provider builder supports attribution through `with_site_url` and
-`with_app_name`. [Chat API](https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion) ·
+fallback, filters, and price ceilings, plus transforms, up to 16 fallback models, route, reasoning,
+and usage reporting. By default, OpenRouter enables replayable `reasoning_details` on its Chat
+Completions dialect. The provider builder supports attribution through `with_site_url` and
+`with_app_name`, and rejects `CallOptions::with_tools_disabled(true)` on `:online` and `@preset/`
+models that cannot suppress server-side tools. [Chat API](https://openrouter.ai/docs/api/api-reference/chat/create-a-chat-completion) ·
 [Provider routing](https://openrouter.ai/docs/features/provider-routing) ·
 [Transforms](https://openrouter.ai/docs/guides/features/message-transforms) ·
 [Usage accounting](https://openrouter.ai/blog/announcements/smarter-charts-inline-svgs-and-live-usage-accounting/)
 
-The Perplexity preset calls `POST /v1/sonar` for buffered and streaming generation.
-`PerplexityOptions` exposes search mode, domain, recency and date filters, search context,
-location, and `disable_search`. The codec keeps `citations` and `search_results` in Perplexity
-provider metadata and projects citation URLs into canonical citation parts in buffered and
-completed streaming responses. [Sonar migration](https://docs.perplexity.ai/docs/agent-api/migrate-from-sonar/overview) ·
-[Search filters](https://docs.perplexity.ai/docs/legacy/sonar/filters)
+Starting in Siumai `0.13.0`, `PerplexityProvider` defaults to `PerplexityApiMode::Agent`
+(`POST /v1/agent`) and implements `EmbeddingModelProvider` (`POST /v1/embeddings`):
 
-The preset implementations record this endpoint and option evidence on 2026-12-07.
+| Surface | Selector / handle | Wire operation and typed options |
+|---|---|---|
+| Agent API (default) | `perplexity(model_or_preset)` / `provider.agent(...)` | `POST /v1/agent`. Accepts an Agent preset (`fast`, `low`, `medium`, `high`, `xhigh`) or explicit model ID. `PerplexityAgentOptions` exposes `instructions`, native `tools`, fallback `models`, `max_steps`, `max_tool_calls`, `previous_response_id`, `store`, `language_preference`, `reasoning` (`PerplexityAgentReasoning`), and `skills`. Supports `CallOptions::with_tools_disabled(true)` (sets `max_tool_calls: 0` and omits tools/skills) and projects citation URLs into canonical citation parts in both buffered and streaming responses. [Agent API](https://docs.perplexity.ai/docs/agent-api/overview) |
+| Legacy Sonar | `PerplexityProvider::builder().with_api_mode(PerplexityApiMode::Sonar)` / `provider.sonar(model)` | `POST /v1/sonar` compatibility mode. `PerplexityOptions` exposes search mode, domain, recency and date filters, search context, location, and `disable_search`. General tool suppression is unavailable on legacy Sonar. [Sonar migration](https://docs.perplexity.ai/docs/agent-api/migrate-from-sonar/overview) · [Search filters](https://docs.perplexity.ai/docs/legacy/sonar/filters) |
+| Quantized Embeddings | `perplexity::embedding(model)` / `provider.embedding(model)` | `POST /v1/embeddings`. Accepts up to 512 inputs per call with optional `EmbeddingRequest::with_dimensions` and `PerplexityEmbeddingOptions::encoding_format` (`PerplexityEmbeddingEncodingFormat::Base64Int8` default or `Base64Binary`). |
+
 [Together compatibility guide](https://docs.together.ai/docs/inference/openai-compatibility) ·
 [Compatible preset profiles](support-policy.md#compatible-preset-profiles)
 
-## Configure a compatible Chat Completions endpoint
+## Configure a compatible endpoint and dialect
 
-The concise constructor accepts public HTTPS and loopback HTTP(S). It defaults to the ordinary
-Chat Completions mode, unauthenticated requests, and a replay audience scoped to the configured
-instance. It applies `EndpointConfig::public_or_loopback`.
+The concise constructor accepts public HTTPS and loopback HTTP(S). It defaults to ordinary Chat
+Completions mode, unauthenticated requests, and a replay audience scoped to the configured
+instance (`EndpointConfig::public_or_loopback`). For LAN, Docker, Tailscale, or internal HTTPS
+gateways, use `Siumai::builder().openai_compatible_endpoint(name, endpoint)` or
+`OpenAiCompatibleProvider::custom_endpoint(name, endpoint)` with an explicit `EndpointConfig`.
 
 ```rust,no_run
 use siumai::{Siumai, language};
@@ -108,18 +121,26 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
 ```
 
 Use `.configure(|builder| builder.with_api_key(key))` before `.build()` for a gateway that
-expects bearer authentication. The same model supports `language::stream(&model, "Hello").await?`. Replace
-`your-served-model` with a model the endpoint serves. Construction and model binding are
-synchronous and network-free.
+expects bearer authentication. The same provider also supports `language::stream(&model, "Hello").await?`,
+`OpenAiCompatibleProvider::embedding(model)` (`embedding_registration()`), and
+`OpenAiCompatibleProvider::image(model)` (`image_registration()`). Replace `your-served-model`
+with a model the endpoint serves. Construction and model binding are synchronous and network-free.
 
-Generic OpenAI-compatible endpoints and all 13 presets use `ChatCompletionsDialect::openai_compatible()`
-by default. Responses and SSE deltas use the first nonempty string in `reasoning_content` or
-`reasoning`, in that order. Assistant history replays reasoning as `reasoning_content`.
+Generic OpenAI-compatible endpoints and presets start from `ChatCompletionsDialect::openai_compatible()`
+by default (decoding the first nonempty string in `reasoning_content` or `reasoning` and replaying
+assistant reasoning as `reasoning_content`), with provider-specific defaults where documented:
 
-To customize this behavior, use `with_chat_dialect` on the generic `OpenAiCompatibleProvider`
-builder or on `OpenAiCompatibleProfile`. Individual preset builders do not expose this method.
-Use `ChatCompletionsDialect::openai_compatible().without_reasoning_input_field()` to read
-reasoning but omit it on replay, or `ChatCompletionsDialect::generic()` for strict handling.
+- **OpenRouter**: enables replayable `reasoning_details`.
+- **Mistral**: enables `ContentThinkingMode::MistralContentBlocks`.
+- **Cerebras**: sends `MaxOutputTokensField::MaxCompletionTokens` and replays reasoning in `reasoning`.
+- **DeepInfra**: configures `ReasoningTokenAccounting::ExcludedFromCompletion`.
+
+Both the generic `OpenAiCompatibleProviderBuilder` / `OpenAiCompatibleProfile` and **all 13 preset
+builders** expose `.with_endpoint(...)` (accepting `EndpointConfig`, or `AzureEndpoint` on Azure)
+and `.with_chat_dialect(ChatCompletionsDialect)` so callers can tune wire quirks without dropping
+down to a raw generic profile. For example, use
+`ChatCompletionsDialect::openai_compatible().without_reasoning_input_field()` to decode reasoning
+without replaying it, or `ChatCompletionsDialect::generic()` for strict OpenAI baseline handling.
 
 ## Choose an explicit profile
 
@@ -162,7 +183,7 @@ API mode.
 - For a narrower explicit policy, use `OpenAiCompatibleProfile::public_custom`,
   `local_explicit`, or `custom_endpoint` with a specific `EndpointConfig` grant. Connect-time
   checks enforce that grant. Choose the policy before supplying credentials.
-- `SystemProxy` is the V2 route default. It uses a matching environment proxy or guarded direct
+- `SystemProxy` is the default route. It uses a matching environment proxy or guarded direct
   connections. Use `ProviderHttpTransportSettings::strict_direct()` on the provider builder to
   bypass the proxy environment. Resource downloads have their own unauthenticated Direct policy.
   Explicit CONNECT accepts a restrictive HTTPS destination policy.
@@ -171,7 +192,6 @@ API mode.
   already includes the service's compatible path. Azure legacy URLs also require a matching
   deployment.
 
-See the [transport contract](../architecture/transport-contract.md) and
-[migration guide](../migration/siumai-next.md#2-choose-a-selector-or-replace-the-typed-construction-stages).
-The facade contract suite exercises buffered generation and SSE against an in-process endpoint,
-including unauthenticated calls.
+See the [transport contract](../architecture/transport-contract.md) and the
+[v0.13 migration guide](../migration/v0.13.md). The facade contract suite exercises buffered
+generation and SSE against an in-process endpoint, including unauthenticated calls.

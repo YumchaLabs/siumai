@@ -31,7 +31,7 @@ pub use options::{
 };
 pub use provider::{
     VolcengineConfigError, VolcengineCredential, VolcengineLanguageApi, VolcengineLanguageModel,
-    VolcengineProvider, VolcengineProviderBuilder,
+    VolcengineProvider, VolcengineProviderBuilder, VolcengineRegion,
 };
 pub use video::{
     ArkMediaSource, ArkMediaUrlWire, ArkVideoAudioRole, ArkVideoContent, ArkVideoCreateRequest,

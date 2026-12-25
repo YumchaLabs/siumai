@@ -197,6 +197,48 @@ impl PrepareStepResult {
     }
 }
 
+/// Classification of a local tool call failure eligible for [`RepairToolCallFn`].
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ToolCallRepairFailureKind {
+    /// The model emitted a tool name that is not bound in the active local tool catalog.
+    UnknownTool,
+    /// The model emitted arguments that failed schema or typed validation for a known tool.
+    InvalidArguments,
+}
+
+/// Owned context passed to an asynchronous [`RepairToolCallFn`] hook before falling back
+/// to a recoverable error outcome or fatal failure.
+///
+/// Ordinary `Debug` redacts message and argument payloads.
+pub struct ToolCallRepairContext {
+    pub step_index: u32,
+    pub call: ToolCall,
+    pub failure_kind: ToolCallRepairFailureKind,
+    pub error_message: String,
+    pub available_tools: Vec<ToolSpec>,
+    pub messages: Vec<Message>,
+    pub cancellation: Cancellation,
+}
+
+impl fmt::Debug for ToolCallRepairContext {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("ToolCallRepairContext")
+            .field("step_index", &self.step_index)
+            .field("call", &self.call)
+            .field("failure_kind", &self.failure_kind)
+            .field("available_tool_count", &self.available_tools.len())
+            .field("message_count", &self.messages.len())
+            .finish_non_exhaustive()
+    }
+}
+
+/// Optional async hook invoked when a local tool call names an unknown tool or fails
+/// argument validation, before falling back to a recoverable error outcome.
+pub type RepairToolCallFn =
+    Arc<dyn Fn(ToolCallRepairContext) -> BoxFuture<'static, Option<ToolCall>> + Send + Sync>;
+
 pub type PrepareStepFn = Arc<
     dyn Fn(PrepareStepContext) -> BoxFuture<'static, Result<PrepareStepResult, Error>>
         + Send
@@ -289,6 +331,7 @@ pub(crate) struct RunConfig {
     pub(crate) approval_decider: Arc<dyn ApprovalDecider>,
     pub(crate) allowed_route: Option<RouteId>,
     pub(crate) provider_options: Vec<PendingProviderOption>,
+    pub(crate) raw_provider_options: Vec<serde_json::Value>,
     pub(crate) step_options: StepOptions,
     pub(crate) call_options: CallOptions,
     pub(crate) budget: RunBudget,
@@ -296,6 +339,7 @@ pub(crate) struct RunConfig {
     pub(crate) projection_policy: ProjectionPolicy,
     pub(crate) tool_outcome_policy: ToolOutcomePolicy,
     pub(crate) prepare_step: Option<PrepareStepFn>,
+    pub(crate) repair_tool_call: Option<RepairToolCallFn>,
     pub(crate) callbacks: Callbacks,
     config_error: Option<Arc<Error>>,
     call_options_error: Option<Arc<Error>>,
@@ -314,6 +358,7 @@ impl Default for RunConfig {
             approval_decider: Arc::new(ExternalApprovalDecider::default()),
             allowed_route: None,
             provider_options: Vec::new(),
+            raw_provider_options: Vec::new(),
             step_options: StepOptions::default(),
             call_options: CallOptions::default(),
             budget: RunBudget::default(),
@@ -321,6 +366,7 @@ impl Default for RunConfig {
             projection_policy: ProjectionPolicy::Strict,
             tool_outcome_policy: ToolOutcomePolicy::default(),
             prepare_step: None,
+            repair_tool_call: None,
             callbacks: Callbacks::default(),
             config_error: None,
             call_options_error: None,
@@ -414,6 +460,9 @@ pub(crate) fn merge_generation(base: &mut GenerationConfig, overrides: Generatio
     base.max_output_tokens = overrides.max_output_tokens.or(base.max_output_tokens);
     base.temperature = overrides.temperature.or(base.temperature);
     base.top_p = overrides.top_p.or(base.top_p);
+    base.top_k = overrides.top_k.or(base.top_k);
+    base.presence_penalty = overrides.presence_penalty.or(base.presence_penalty);
+    base.frequency_penalty = overrides.frequency_penalty.or(base.frequency_penalty);
     base.seed = overrides.seed.or(base.seed);
     base.reasoning = overrides.reasoning.or(base.reasoning.take());
     if !overrides.stop_sequences.is_empty() {
@@ -511,6 +560,14 @@ macro_rules! run_config_methods {
             }
             self
         }
+        /// Bind raw JSON provider options to the model selected before fallback.
+        ///
+        /// The value must be a JSON object and is validated against `CallOptions` bounds and
+        /// the selected provider's protected-field rules before submission.
+        pub fn with_raw_provider_option(mut self, option: serde_json::Value) -> Self {
+            self.config.raw_provider_options.push(option);
+            self
+        }
         pub fn step_options(mut self, options: crate::StepOptions) -> Self {
             self.config.step_options = options;
             self
@@ -594,6 +651,17 @@ macro_rules! run_config_methods {
                 + 'static,
         {
             self.config.prepare_step =
+                Some(std::sync::Arc::new(move |context| Box::pin(hook(context))));
+            self
+        }
+        /// Attempt to repair an unknown tool name or invalid tool arguments before falling
+        /// back to a recoverable error outcome or fatal failure.
+        pub fn repair_tool_call<F, Fut>(mut self, hook: F) -> Self
+        where
+            F: Fn(crate::ToolCallRepairContext) -> Fut + Send + Sync + 'static,
+            Fut: std::future::Future<Output = Option<siumai_core::ToolCall>> + Send + 'static,
+        {
+            self.config.repair_tool_call =
                 Some(std::sync::Arc::new(move |context| Box::pin(hook(context))));
             self
         }

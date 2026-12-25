@@ -33,14 +33,18 @@ mod private {
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 #[non_exhaustive]
 pub enum ProviderAnnotationKind {
+    /// Annotation attached to an entire [`Message`](crate::Message).
     Message,
+    /// Annotation attached to an individual [`MessagePart`](crate::MessagePart).
     Content,
+    /// Annotation attached to a model-visible [`ToolSpec`](crate::ToolSpec).
     Tool,
 }
 
 /// A sealed marker for one supported provider-annotation target.
 #[allow(private_bounds)]
 pub trait ProviderAnnotationTarget: private::Sealed + 'static {
+    /// Node kind represented by this target marker.
     const KIND: ProviderAnnotationKind;
 }
 
@@ -82,10 +86,12 @@ pub trait TypedProviderAnnotation: Serialize {
     /// The single semantic node kind on which this annotation is valid.
     type Target: ProviderAnnotationTarget;
 
+    /// Canonical provider namespace (must be a valid [`ProviderId`]).
     const NAMESPACE: &'static str;
     /// Exact provider API mode when the annotation is mode-specific.
     const API_MODE: Option<&'static str> = None;
 
+    /// Validate provider-specific invariants before serialization or after decoding.
     fn validate(&self) -> Result<(), ProviderAnnotationError> {
         Ok(())
     }
@@ -160,10 +166,12 @@ impl ProviderAnnotation {
         })
     }
 
+    /// Return the provider namespace owning this annotation.
     pub fn namespace(&self) -> &ProviderId {
         &self.namespace
     }
 
+    /// Return the optional API mode scope for this annotation.
     pub fn api_mode(&self) -> Option<&ApiModeId> {
         self.api_mode.as_ref()
     }
@@ -186,8 +194,11 @@ pub struct ProviderAnnotations<Target: ProviderAnnotationTarget> {
     target: PhantomData<fn() -> Target>,
 }
 
+/// Message-scoped durable provider annotation collection.
 pub type MessageAnnotations = ProviderAnnotations<MessageAnnotationTarget>;
+/// Content-part-scoped durable provider annotation collection.
 pub type ContentAnnotations = ProviderAnnotations<ContentAnnotationTarget>;
+/// Tool-specification-scoped durable provider annotation collection.
 pub type ToolAnnotations = ProviderAnnotations<ToolAnnotationTarget>;
 
 impl<Target: ProviderAnnotationTarget> Default for ProviderAnnotations<Target> {
@@ -211,6 +222,7 @@ impl<Target: ProviderAnnotationTarget> fmt::Debug for ProviderAnnotations<Target
 }
 
 impl<Target: ProviderAnnotationTarget> ProviderAnnotations<Target> {
+    /// Validate, serialize, and insert a typed provider annotation into this collection.
     pub fn insert<T>(&mut self, value: &T) -> Result<(), ProviderAnnotationError>
     where
         T: TypedProviderAnnotation<Target = Target>,
@@ -219,6 +231,7 @@ impl<Target: ProviderAnnotationTarget> ProviderAnnotations<Target> {
         self.insert_erased(annotation)
     }
 
+    /// Fluent builder equivalent of [`Self::insert`].
     pub fn with<T>(mut self, value: &T) -> Result<Self, ProviderAnnotationError>
     where
         T: TypedProviderAnnotation<Target = Target>,
@@ -227,14 +240,17 @@ impl<Target: ProviderAnnotationTarget> ProviderAnnotations<Target> {
         Ok(self)
     }
 
+    /// Look up the erased annotation entry for `namespace`, if present.
     pub fn get(&self, namespace: &ProviderId) -> Option<&ProviderAnnotation> {
         self.entries.get(namespace)
     }
 
+    /// Iterate over all provider namespaces attached to this request node.
     pub fn namespaces(&self) -> impl ExactSizeIterator<Item = &ProviderId> {
         self.entries.keys()
     }
 
+    /// Return `true` when no provider annotations are attached.
     pub fn is_empty(&self) -> bool {
         self.entries.is_empty()
     }
@@ -440,6 +456,7 @@ pub struct ProviderAnnotationBudget {
 }
 
 impl ProviderAnnotationBudget {
+    /// Construct an annotation validation budget with explicit namespace, entry, and byte limits.
     pub const fn new(
         max_namespaces_per_node: usize,
         max_entries: usize,
@@ -454,18 +471,22 @@ impl ProviderAnnotationBudget {
         }
     }
 
+    /// Maximum distinct provider namespaces permitted on a single node.
     pub const fn max_namespaces_per_node(self) -> usize {
         self.max_namespaces_per_node
     }
 
+    /// Maximum total annotation entries permitted across an entire request.
     pub const fn max_entries(self) -> usize {
         self.max_entries
     }
 
+    /// Maximum encoded JSON byte size permitted for one namespace entry.
     pub const fn max_entry_bytes(self) -> usize {
         self.max_entry_bytes
     }
 
+    /// Maximum aggregate encoded JSON byte size permitted across an entire request.
     pub const fn max_total_bytes(self) -> usize {
         self.max_total_bytes
     }
@@ -530,43 +551,106 @@ pub(crate) struct ProviderAnnotationUsage {
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum ProviderAnnotationError {
+    /// Annotation namespace failed [`ProviderId`] validation.
     #[error("provider annotation namespace is invalid: {0}")]
     InvalidNamespace(String),
+    /// Annotation API mode failed [`ApiModeId`] validation.
     #[error("provider annotation API mode is invalid: {0}")]
     InvalidApiMode(String),
+    /// Serialized annotation payload was not a JSON object.
     #[error("provider annotation for `{namespace}` must serialize to an object")]
-    ExpectedObject { namespace: String },
+    ExpectedObject {
+        /// Offending provider namespace.
+        namespace: String,
+    },
+    /// The same provider namespace was inserted more than once on one node.
     #[error("provider annotation namespace `{namespace}` occurs more than once on one node")]
-    DuplicateNamespace { namespace: String },
+    DuplicateNamespace {
+        /// Duplicate provider namespace.
+        namespace: String,
+    },
+    /// A single node exceeded [`ProviderAnnotationBudget::max_namespaces_per_node`].
     #[error("provider annotations contain {actual} namespaces; the per-node maximum is {maximum}")]
-    TooManyNamespaces { actual: usize, maximum: usize },
+    TooManyNamespaces {
+        /// Observed namespace count.
+        actual: usize,
+        /// Maximum permitted namespaces per node.
+        maximum: usize,
+    },
+    /// Annotation JSON attempted to set a protected credential, endpoint, or transport field.
     #[error("provider annotation contains protected field `{path}`")]
-    ProtectedField { path: String },
+    ProtectedField {
+        /// Rejected field path.
+        path: String,
+    },
+    /// One annotation entry exceeded its maximum encoded JSON byte size.
     #[error("provider annotation is {actual} bytes; the maximum is {maximum}")]
-    TooLarge { actual: usize, maximum: usize },
+    TooLarge {
+        /// Measured byte length.
+        actual: usize,
+        /// Maximum permitted byte length.
+        maximum: usize,
+    },
+    /// Annotation JSON exceeded the maximum nesting depth.
     #[error("provider annotation exceeds the maximum JSON nesting depth of {maximum}")]
-    TooDeep { maximum: usize },
+    TooDeep {
+        /// Maximum permitted nesting depth.
+        maximum: usize,
+    },
+    /// Annotation JSON exceeded the maximum object field count.
     #[error("provider annotation exceeds the {maximum}-field limit")]
-    TooManyFields { maximum: usize },
+    TooManyFields {
+        /// Maximum permitted field count.
+        maximum: usize,
+    },
+    /// Decoded annotation's API mode did not match [`TypedProviderAnnotation::API_MODE`].
     #[error(
         "provider annotation for `{namespace}` has API mode {actual_api_mode:?}, expected {expected_api_mode:?}"
     )]
     ApiModeMismatch {
+        /// Provider namespace.
         namespace: String,
+        /// Expected API mode declared by the target type.
         expected_api_mode: Option<String>,
+        /// Actual API mode stored on the annotation.
         actual_api_mode: Option<String>,
     },
+    /// Annotation JSON failed strict typed deserialization for `namespace`.
     #[error("provider annotation for `{namespace}` does not match its typed schema")]
-    InvalidTypedPayload { namespace: String },
+    InvalidTypedPayload {
+        /// Provider namespace whose schema failed to match.
+        namespace: String,
+    },
+    /// Aggregate annotation entry count exceeded [`ProviderAnnotationBudget::max_entries`].
     #[error("provider annotations contain {actual} entries; the request maximum is {maximum}")]
-    TooManyEntries { actual: usize, maximum: usize },
+    TooManyEntries {
+        /// Observed entry count.
+        actual: usize,
+        /// Maximum permitted entries per request.
+        maximum: usize,
+    },
+    /// Aggregate annotation byte size exceeded [`ProviderAnnotationBudget::max_total_bytes`].
     #[error("provider annotations total {actual} bytes; the request maximum is {maximum}")]
-    CollectionTooLarge { actual: usize, maximum: usize },
+    CollectionTooLarge {
+        /// Observed aggregate byte size.
+        actual: usize,
+        /// Maximum permitted aggregate byte size.
+        maximum: usize,
+    },
     /// Provider-owned validation failure with a sanitized public reason.
     #[error("provider rejected annotation `{path}`: {reason}")]
-    Rejected { path: String, reason: String },
+    Rejected {
+        /// Rejected annotation field path.
+        path: String,
+        /// Sanitized validation failure reason.
+        reason: String,
+    },
+    /// Serializing a typed annotation failed unexpectedly.
     #[error("failed to serialize provider annotation for `{namespace}`")]
-    Serialization { namespace: String },
+    Serialization {
+        /// Provider namespace that failed serialization.
+        namespace: String,
+    },
 }
 
 fn parse_namespace(value: &str) -> Result<ProviderId, ProviderAnnotationError> {

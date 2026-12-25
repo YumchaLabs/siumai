@@ -171,7 +171,7 @@ impl SpeechModel for AzureOpenAiSpeechModel {
                     voice: voice.to_owned(),
                     format,
                     speed: request.speed(),
-                    instructions: None,
+                    instructions: request.instructions().map(str::to_owned),
                 },
             )?;
             if self.deployment_in_path

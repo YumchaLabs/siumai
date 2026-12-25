@@ -6,6 +6,8 @@ pub use crate::deepgram::{
     DeepgramTranscriptionModel, DeepgramTranscriptionOptions, DeepgramTranscriptionResponse,
     VERSION,
 };
+#[cfg(feature = "streaming")]
+pub use crate::deepgram::{DeepgramStreamingSpeechModel, DeepgramStreamingTranscriptionModel};
 
 pub mod models {
     pub use crate::deepgram::models::*;

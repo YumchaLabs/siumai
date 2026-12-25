@@ -13,18 +13,20 @@ use std::marker::PhantomData;
 use base64::Engine as _;
 use serde::de::{self, IgnoredAny, MapAccess, SeqAccess, Visitor, value::MapAccessDeserializer};
 use serde::{Deserialize, Deserializer};
-use serde_json::{Map, Value};
+use serde_json::{Map, Value, json};
 use siumai_core::{
-    ContentPart, Error, GenerationConfig, LanguageRequest, MediaPart, Message, MessagePart,
-    MessageRole, ModelId, ReasoningEffort, StructuredOutputSpec, ToolCall, ToolChoice, ToolOutcome,
-    ToolResult, ToolSpec,
+    ApiModeId, ContentPart, Error, ErrorKind, GenerationConfig, LanguageRequest, MediaPart,
+    Message, MessagePart, MessageRole, ModelId, OpaqueProviderBudget, OpaqueProviderItem,
+    ProtocolId, ProviderId, ProviderProvenance, ProviderScope, ReasoningEffort, ReplayDomain,
+    ReplayDomainId, StructuredOutputSpec, ToolCall, ToolChoice, ToolOutcome, ToolResult, ToolSpec,
 };
 use url::{SyntaxViolation, Url};
 
 use super::options::MAX_TOOL_LIST;
 use super::{
-    CacheControl, CacheTtl, CustomToolConstraints, MessagesMetadata, MessagesRequestOptions,
-    MessagesServiceTierPreference, OutputEffort, ThinkingConfig,
+    API_MODE_ID, CacheControl, CacheTtl, CustomToolConstraints, MessagesMetadata,
+    MessagesRequestOptions, MessagesServiceTierPreference, OPAQUE_CONTENT_BLOCK_KIND, OutputEffort,
+    PROTOCOL_ID, ThinkingConfig,
 };
 
 /// Maximum JSON body accepted by [`decode_messages_request`].
@@ -150,11 +152,13 @@ pub fn decode_messages_request(body: &[u8]) -> Result<DecodedMessagesRequest, Er
         ..MessagesRequestOptions::default()
     };
     let output = wire.output_config.map(|value| value.0).unwrap_or_default();
+    let provenance = inbound_provenance(&wire.model)?;
     let mut prompt = PromptDecoder {
         messages: Vec::with_capacity(turns.len()),
         pending_calls: BTreeMap::new(),
         seen_tool_ids: BTreeSet::new(),
         remaining_blocks: MAX_TOTAL_BLOCKS,
+        provenance,
     };
     if let Some(system) = wire.system {
         prompt.append(MessageRole::System, system)?;
@@ -167,14 +171,13 @@ pub fn decode_messages_request(body: &[u8]) -> Result<DecodedMessagesRequest, Er
         prompt.append(role, turn.content)?;
     }
 
-    let mut request = LanguageRequest::new(prompt.messages).with_generation(GenerationConfig {
-        max_output_tokens: Some(wire.max_tokens),
-        temperature: wire.temperature,
-        top_p: wire.top_p,
-        stop_sequences: wire.stop_sequences,
-        reasoning: reasoning_effort(thinking, output.effort),
-        ..GenerationConfig::default()
-    });
+    let mut generation = GenerationConfig::default();
+    generation.max_output_tokens = Some(wire.max_tokens);
+    generation.temperature = wire.temperature;
+    generation.top_p = wire.top_p;
+    generation.stop_sequences = wire.stop_sequences;
+    generation.reasoning = reasoning_effort(thinking, output.effort);
+    let mut request = LanguageRequest::new(prompt.messages).with_generation(generation);
     request.tools = wire
         .tools
         .0
@@ -480,6 +483,7 @@ struct PromptDecoder {
     pending_calls: BTreeMap<String, String>,
     seen_tool_ids: BTreeSet<String>,
     remaining_blocks: usize,
+    provenance: ProviderProvenance,
 }
 
 impl PromptDecoder {
@@ -577,9 +581,15 @@ impl PromptDecoder {
                         thinking,
                         signature,
                     },
-                ) => reasoning_part(thinking, &signature)?,
+                ) => {
+                    let (reasoning, opaque) =
+                        thinking_parts(thinking, signature, &self.provenance)?;
+                    parts.push(reasoning);
+                    parts.push(opaque);
+                    continue;
+                }
                 (MessageRole::Assistant, BlockWire::RedactedThinking { data }) => {
-                    reasoning_part(String::new(), &data)?
+                    redacted_thinking_part(data, &self.provenance)?
                 }
                 (_, BlockWire::Unsupported) => {
                     return Err(Error::unsupported(
@@ -598,6 +608,17 @@ impl PromptDecoder {
             self.messages.push(Message::new(MessageRole::Tool, results));
         }
         if !parts.is_empty() {
+            OpaqueProviderBudget::default()
+                .validate(parts.iter().filter_map(|part| match part.content() {
+                    ContentPart::ProviderOpaque(item) => Some(item),
+                    _ => None,
+                }))
+                .map_err(|source| {
+                    Error::invalid_input(
+                        "Anthropic Messages opaque thinking blocks exceeded limits",
+                    )
+                    .with_source(source)
+                })?;
             self.messages.push(Message::new(role, parts));
         }
         Ok(())
@@ -619,13 +640,81 @@ fn text_part(
     }
 }
 
-fn reasoning_part(text: String, replay_data: &str) -> Result<MessagePart, Error> {
-    if replay_data.trim().is_empty() {
+fn inbound_provenance(model: &ModelId) -> Result<ProviderProvenance, Error> {
+    let scope = ProviderScope::new(ProviderId::new("anthropic").map_err(|source| {
+        Error::new(ErrorKind::Internal, "invalid static Anthropic provider ID").with_source(source)
+    })?)
+    .with_protocol(ProtocolId::new(PROTOCOL_ID).map_err(|source| {
+        Error::new(ErrorKind::Internal, "invalid static Anthropic protocol ID").with_source(source)
+    })?)
+    .with_api_mode(ApiModeId::new(API_MODE_ID).map_err(|source| {
+        Error::new(ErrorKind::Internal, "invalid static Anthropic API mode ID").with_source(source)
+    })?)
+    .with_replay_domain(ReplayDomain::custom(
+        ReplayDomainId::new("anthropic-messages-inbound").map_err(|source| {
+            Error::new(
+                ErrorKind::Internal,
+                "invalid static Anthropic inbound replay domain",
+            )
+            .with_source(source)
+        })?,
+    ));
+    ProviderProvenance::from_scope(&scope, model.clone()).map_err(|source| {
+        Error::invalid_input("invalid Anthropic Messages inbound provenance").with_source(source)
+    })
+}
+
+fn thinking_parts(
+    thinking: String,
+    signature: String,
+    provenance: &ProviderProvenance,
+) -> Result<(MessagePart, MessagePart), Error> {
+    if signature.trim().is_empty() {
         return Err(Error::invalid_input(
             "Anthropic Messages thinking block requires non-empty replay data",
         ));
     }
-    Ok(MessagePart::new(ContentPart::Reasoning { text }))
+    let item = OpaqueProviderItem::new(
+        provenance.clone(),
+        OPAQUE_CONTENT_BLOCK_KIND,
+        json!({
+            "type": "thinking",
+            "thinking": thinking,
+            "signature": signature,
+        }),
+    )
+    .map_err(|source| {
+        Error::invalid_input("Anthropic Messages thinking block exceeded opaque bounds")
+            .with_source(source)
+    })?;
+    Ok((
+        MessagePart::new(ContentPart::Reasoning { text: thinking }),
+        MessagePart::new(ContentPart::ProviderOpaque(item)),
+    ))
+}
+
+fn redacted_thinking_part(
+    data: String,
+    provenance: &ProviderProvenance,
+) -> Result<MessagePart, Error> {
+    if data.trim().is_empty() {
+        return Err(Error::invalid_input(
+            "Anthropic Messages thinking block requires non-empty replay data",
+        ));
+    }
+    let item = OpaqueProviderItem::new(
+        provenance.clone(),
+        OPAQUE_CONTENT_BLOCK_KIND,
+        json!({
+            "type": "redacted_thinking",
+            "data": data,
+        }),
+    )
+    .map_err(|source| {
+        Error::invalid_input("Anthropic Messages redacted_thinking block exceeded opaque bounds")
+            .with_source(source)
+    })?;
+    Ok(MessagePart::new(ContentPart::ProviderOpaque(item)))
 }
 
 fn decode_tool_outcome(

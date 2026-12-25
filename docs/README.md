@@ -8,7 +8,7 @@ rules below before relying on it.
 
 | Area | Document | Status |
 |---|---|---|
-| Getting started | [Workspace README](../README.md), [facade guide](../siumai/README.md) | `0.12.0` quickstart, eight-family dual-namespace selectors, and Cargo features |
+| Getting started | [Workspace README](../README.md), [facade guide](../siumai/README.md) | `0.13.0` quickstart, eight-family dual-namespace selectors, streaming audio, remote catalog, and Cargo features |
 | Repository working rules | [AGENTS.md](../AGENTS.md) | Current |
 | Contributor guide | [CONTRIBUTING.md](../CONTRIBUTING.md) | Current provider and validation checklist |
 | Architecture | [Architecture overview](architecture/overview.md) | Current crate ownership and dependency flow |
@@ -27,7 +27,7 @@ rules below before relying on it.
 | Claude on Vertex AI | [Vertex Anthropic guide](providers/google-vertex-anthropic.md) | Project-scoped Anthropic Messages evidence |
 | Amazon Bedrock | [Amazon Bedrock guide](providers/amazon-bedrock.md) | Converse, InvokeModel, credential rotation, and image model lifecycle |
 | Other provider guides | [Cohere](providers/cohere.md), [DeepSeek](providers/deepseek.md), [MiniMax](providers/minimax.md) | Dated provider/API-mode and resource evidence |
-| Breaking API migration | [0.11.0 to 0.12.0](migration/v0.12.md), [0.11.0-beta.x to 0.11.0](migration/siumai-next.md) | `0.12.0` breaking architecture, runtime, facade, server, and MCP migration |
+| Breaking API migration | [0.12.x to 0.13.0](migration/v0.13.md), [0.11.0 to 0.12.0](migration/v0.12.md) | `0.13.0` breaking API, runtime, transport, streaming audio, MCP, and server migration |
 | Migrating from other SDKs | [From Vercel AI SDK, rig, and async-openai](migration/from-other-sdks.md) | Side-by-side API mapping, failover, deferred tools, and gateway patterns |
 | Release process | [Releasing](releasing.md) | Current manual workflow and known release-plz restart limitation |
 
@@ -44,17 +44,16 @@ to compile every facade example with its declared feature set.
 | [`structured_and_tools`](../siumai/examples/structured_and_tools.rs) | `openai,runtime,json-schema,macros` | Typed tools and object output |
 | [`ollama_local`](../siumai/examples/ollama_local.rs) | `ollama,runtime` | A language call to a local Ollama server |
 | [`provider_switching`](../siumai/examples/provider_switching.rs) | `openai,anthropic,google,runtime` | Shared call shape for three providers |
-| [`registry_and_builder`](../siumai/examples/registry_and_builder.rs) | `openai,ollama,registry` | Typed provider hubs and local route lookup |
+| [`registry_and_builder`](../siumai/examples/registry_and_builder.rs) | `openai,ollama,registry` | Typed provider hubs, local route lookup, and Registry default middleware layering |
 | [`axum_ui_stream`](../siumai/examples/axum_ui_stream.rs) | `openai,server-ui` | Axum chat endpoint for Vercel AI SDK `useChat` (zero downstream protocol codecs) |
-| [`multimodal_and_embeddings`](../siumai/examples/multimodal_and_embeddings.rs) | `openai,runtime` | Media input, embeddings, and cosine similarity |
-| [`all_modalities`](../siumai/examples/all_modalities.rs) | `openai,cohere` | Live OpenAI `gpt-image-2` generation, speech, transcription, and Cohere reranking |
+| [`multimodal_and_embeddings`](../siumai/examples/multimodal_and_embeddings.rs) | `openai,runtime` | Media input, concurrent chunked embeddings, and cosine similarity |
+| [`all_modalities`](../siumai/examples/all_modalities.rs) | `openai,cohere` | Live OpenAI `gpt-image-2.6-sunburst` generation, buffered speech, `gpt-transcribe`, and Cohere `rerank-v5.0-fast` |
 | [`agent_delegation_and_state`](../siumai/examples/agent_delegation_and_state.rs) | `runtime,macros` | Offline state injection, specialist delegation, and conversation history |
 | [`middleware_and_testing`](../siumai/examples/middleware_and_testing.rs) | `runtime` | Offline guardrail, cache, telemetry, tracing, and stream rechunking |
 | [`anthropic_and_ui_approval_gateway`](../siumai/examples/anthropic_and_ui_approval_gateway.rs) | `server,runtime` | Local Anthropic JSON/SSE and Vercel UI approval routes with fixture models |
 | [`vertex_gemini`](../siumai/examples/vertex_gemini.rs) | `google-vertex-gemini,runtime` | Offline Standard and Express handle construction with `global` for Standard `gemini-3.6-flash`, token rotation, and lazy selectors |
-
-OpenAI shut down `gpt-image-1.5` on 2026-12-01 and lists 2027-02-10 as the shutdown date for
-`gpt-image-2`. [OpenAI model lifecycle](https://developers.openai.com/api/docs/deprecations)
+| [`tool_repair_and_multimodal_output`](../siumai/examples/tool_repair_and_multimodal_output.rs) | `runtime,json-schema,macros` | Offline multimodal `ToolOutput::parts`, `AddToolInputExamplesMiddleware`, `repair_tool_call` + `InvalidArgumentsPolicy::Recoverable`, and incremental `RunStream::element_stream()` |
+| [`streaming_audio_and_catalog`](../siumai/examples/streaming_audio_and_catalog.rs) | `deepgram-streaming,elevenlabs-streaming` | Offline Deepgram/ElevenLabs streaming audio binding (`StreamingSpeechModel` / `StreamingTranscriptionModel`) and `RemoteModelCatalog` `probe_connection` / `list_models` |
 
 For live Vertex Gemini calls, check the model's availability in your project and location.
 [Vertex Gemini guide](providers/google-vertex-gemini.md#standard-mode)

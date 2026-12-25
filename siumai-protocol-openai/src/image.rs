@@ -215,6 +215,16 @@ pub fn encode_image_request_with_extras(
     config: &ImageGenerationConfig,
     extras: ImageGenerationExtras<'_>,
 ) -> Result<Value, Error> {
+    if request.aspect_ratio().is_some() {
+        return Err(Error::unsupported(
+            "OpenAI image generation does not support aspect_ratio; specify width and height via size",
+        ));
+    }
+    if request.seed().is_some() {
+        return Err(Error::unsupported(
+            "OpenAI image generation does not support seed",
+        ));
+    }
     let size = request
         .size()
         .map(|size| format!("{}x{}", size.width(), size.height()));

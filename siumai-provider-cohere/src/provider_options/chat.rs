@@ -31,6 +31,31 @@ pub enum CohereSafetyMode {
     Off,
 }
 
+/// Citation generation mode for Cohere v2 Chat document grounding.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "SCREAMING_SNAKE_CASE")]
+#[non_exhaustive]
+pub enum CohereCitationMode {
+    Enabled,
+    Disabled,
+    Fast,
+    Accurate,
+    Off,
+}
+
+/// Options controlling how Cohere generates citations for grounded responses.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct CohereCitationOptions {
+    pub mode: CohereCitationMode,
+}
+
+impl CohereCitationOptions {
+    pub const fn new(mode: CohereCitationMode) -> Self {
+        Self { mode }
+    }
+}
+
 /// A document that the model can use as grounding context.
 #[derive(Clone, PartialEq, Serialize, Deserialize)]
 #[serde(untagged, deny_unknown_fields)]
@@ -92,6 +117,8 @@ pub struct CohereChatOptions {
     pub presence_penalty: Option<f64>,
     #[serde(skip_serializing_if = "Option::is_none", alias = "safety_mode")]
     pub safety_mode: Option<CohereSafetyMode>,
+    #[serde(skip_serializing_if = "Option::is_none", alias = "citation_options")]
+    pub citation_options: Option<CohereCitationOptions>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub documents: Option<Vec<CohereDocument>>,
     #[serde(skip_serializing_if = "Option::is_none", alias = "response_format")]
@@ -102,6 +129,9 @@ pub struct CohereChatOptions {
     /// Include token log probabilities in Cohere response metadata.
     #[serde(skip_serializing_if = "Option::is_none")]
     pub logprobs: Option<bool>,
+    /// Request processing priority between `0` (highest) and `999`.
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub priority: Option<u32>,
 }
 
 impl fmt::Debug for CohereChatOptions {
@@ -113,10 +143,12 @@ impl fmt::Debug for CohereChatOptions {
             .field("frequency_penalty", &self.frequency_penalty)
             .field("presence_penalty", &self.presence_penalty)
             .field("safety_mode", &self.safety_mode)
+            .field("citation_options", &self.citation_options)
             .field("document_count", &self.documents.as_ref().map(Vec::len))
             .field("response_format", &self.response_format)
             .field("strict_tools", &self.strict_tools)
             .field("logprobs", &self.logprobs)
+            .field("priority", &self.priority)
             .finish()
     }
 }
@@ -151,6 +183,16 @@ impl CohereChatOptions {
         self
     }
 
+    pub const fn with_citation_options(mut self, value: CohereCitationOptions) -> Self {
+        self.citation_options = Some(value);
+        self
+    }
+
+    pub const fn with_citation_mode(mut self, mode: CohereCitationMode) -> Self {
+        self.citation_options = Some(CohereCitationOptions::new(mode));
+        self
+    }
+
     pub fn with_documents(mut self, documents: Vec<CohereDocument>) -> Self {
         self.documents = Some(documents);
         self
@@ -168,6 +210,11 @@ impl CohereChatOptions {
 
     pub const fn with_logprobs(mut self, enabled: bool) -> Self {
         self.logprobs = Some(enabled);
+        self
+    }
+
+    pub const fn with_priority(mut self, priority: u32) -> Self {
+        self.priority = Some(priority);
         self
     }
 }
@@ -194,6 +241,9 @@ impl TypedProviderOptions for CohereChatOptions {
             if value.is_some_and(|value| !(0.0..=1.0).contains(&value)) {
                 return Err(rejected(path, "must be between 0 and 1"));
             }
+        }
+        if self.priority.is_some_and(|priority| priority > 999) {
+            return Err(rejected("priority", "must be between 0 and 999"));
         }
         if let Some(CohereResponseFormat::JsonObject {
             json_schema: Some(schema),

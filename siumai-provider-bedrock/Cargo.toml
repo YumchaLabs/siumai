@@ -12,6 +12,10 @@ readme = "README.md"
 keywords = ["ai", "llm", "amazon", "aws", "bedrock"]
 categories = ["api-bindings"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 siumai-core.workspace = true
 siumai-transport.workspace = true

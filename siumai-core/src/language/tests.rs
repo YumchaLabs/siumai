@@ -432,14 +432,12 @@ fn language_input_preserves_messages_and_complete_requests() {
     );
     let request = LanguageRequest {
         messages: vec![annotated_message, replay_message],
-        generation: GenerationConfig {
-            max_output_tokens: Some(123),
-            temperature: Some(0.25),
-            top_p: Some(0.9),
-            stop_sequences: vec!["stop".to_string()],
-            seed: Some(7),
-            reasoning: None,
-        },
+        generation: GenerationConfig::default()
+            .with_max_output_tokens(123)
+            .with_temperature(0.25)
+            .with_top_p(0.9)
+            .with_stop_sequences(["stop"])
+            .with_seed(7),
         tools: vec![
             ToolSpec::new(
                 "lookup",

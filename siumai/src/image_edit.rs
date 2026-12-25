@@ -14,6 +14,7 @@ use crate::{Error, ImageResponse};
 
 /// Source of a shared [`ImageEditModel`] for [`edit_image`].
 pub trait ImageEditModelSource: Send + 'static {
+    /// Resolve this source into a shared image editing model handle.
     fn resolve_image_edit_model(self) -> Result<Arc<dyn ImageEditModel>, Error>;
 }
 

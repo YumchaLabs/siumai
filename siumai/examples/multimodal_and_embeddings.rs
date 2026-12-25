@@ -35,7 +35,7 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
             ContentPart::pdf_bytes(tokio::fs::read(document).await?),
         ])?;
 
-        let vision_reply = generate_text(openai("gpt-5"))
+        let vision_reply = generate_text(openai(openai::models::GPT_6_2_SOL))
             .messages([multimodal_message])
             .await?
             .into_completed()?;
@@ -43,16 +43,17 @@ async fn main() -> Result<(), Box<dyn std::error::Error>> {
     }
 
     let rust_vec = embed_text(
-        openai::embedding("text-embedding-3-small"),
+        openai::embedding(openai::embeddings::TEXT_EMBEDDING_3_SMALL),
         "Rust async SDK",
     )
     .dimensions(256)
     .await?;
     let batch = embed_many(
-        openai::embedding("text-embedding-3-small"),
+        openai::embedding(openai::embeddings::TEXT_EMBEDDING_3_SMALL),
         ["Tokio HTTP client", "Banana bread recipe"],
     )
     .dimensions(256)
+    .max_parallel_calls(2)
     .await?;
 
     for (label, candidate) in ["Tokio HTTP client", "Banana bread recipe"]

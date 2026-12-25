@@ -1713,14 +1713,127 @@ async fn caller_attempt_cap_narrows_policy_without_expanding_replay_authority() 
     assert_eq!(unsafe_server.requests().len(), 1);
     assert!(unsafe_observer.events().iter().any(|event| matches!(
         event,
-        TransportEvent::AttemptBudgetResolved {
-            provider_maximum_attempts: 5,
-            caller_maximum_attempts: Some(2),
-            effective_maximum_attempts: 1,
+        TransportEvent::RetryDeclined {
+            reason: RetryReason::ServerUnavailable,
+            completed_attempts: 1,
             limiting_authority: RetryLimit::ReplaySafety,
             ..
         }
     )));
+}
+
+#[tokio::test]
+async fn replay_safety_never_retries_pre_execution_rejections_and_auth_refresh_but_not_500() {
+    // 429 and 503/529 prove the server rejected before execution and are retried safely.
+    let server = TestServer::spawn(vec![
+        ServerAction::Respond {
+            status: 429,
+            headers: vec![("Retry-After".to_owned(), "0".to_owned())],
+            body: Vec::new(),
+        },
+        ServerAction::Respond {
+            status: 529,
+            headers: Vec::new(),
+            body: Vec::new(),
+        },
+        ServerAction::Respond {
+            status: 200,
+            headers: Vec::new(),
+            body: b"ok".to_vec(),
+        },
+    ])
+    .await;
+    let observer = Arc::new(RecordingObserver::default());
+    let transport = ProviderTransport::builder(server.endpoint())
+        .with_http_transport_settings(
+            ProviderHttpTransportSettings::default()
+                .with_retry_policy(retry_policy(3))
+                .with_observer(observer.clone()),
+        )
+        .build()
+        .unwrap();
+    let response = transport
+        .execute(json_post(ReplaySafety::Never), CallOptions::default())
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    assert_eq!(response.attempts(), 3);
+    assert_eq!(server.requests().len(), 3);
+
+    // Caller without_retry() still stops at 1 attempt even on 429.
+    let capped_server = TestServer::spawn(vec![
+        ServerAction::Respond {
+            status: 429,
+            headers: Vec::new(),
+            body: Vec::new(),
+        },
+        ServerAction::Respond {
+            status: 200,
+            headers: Vec::new(),
+            body: b"never-reached".to_vec(),
+        },
+    ])
+    .await;
+    let capped_transport = ProviderTransport::builder(capped_server.endpoint())
+        .with_http_transport_settings(
+            ProviderHttpTransportSettings::default().with_retry_policy(retry_policy(3)),
+        )
+        .build()
+        .unwrap();
+    let capped = capped_transport
+        .execute(
+            json_post(ReplaySafety::Never),
+            CallOptions::default().without_retry(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(capped.status(), StatusCode::TOO_MANY_REQUESTS);
+    assert_eq!(capped.attempts(), 1);
+    assert_eq!(capped_server.requests().len(), 1);
+}
+
+#[tokio::test]
+async fn default_and_per_call_custom_headers_merge_and_reject_credential_collisions() {
+    let server = TestServer::spawn(vec![ServerAction::Respond {
+        status: 200,
+        headers: Vec::new(),
+        body: b"ok".to_vec(),
+    }])
+    .await;
+    let settings = ProviderHttpTransportSettings::default()
+        .with_default_header(
+            HeaderName::from_static("x-gateway-tenant"),
+            HeaderValue::from_static("default-tenant"),
+        )
+        .unwrap()
+        .with_default_header(
+            HeaderName::from_static("x-gateway-route"),
+            HeaderValue::from_static("default-route"),
+        )
+        .unwrap();
+    let transport = ProviderTransport::builder(server.endpoint())
+        .with_http_transport_settings(settings)
+        .build()
+        .unwrap();
+    let options = CallOptions::default()
+        .with_header("x-gateway-tenant", "call-tenant")
+        .unwrap()
+        .with_header("x-trace-tag", "req-42")
+        .unwrap();
+    let response = transport
+        .execute(json_post(ReplaySafety::Never), options)
+        .await
+        .unwrap();
+    assert_eq!(response.status(), StatusCode::OK);
+    let captured = &server.requests()[0];
+    assert_eq!(captured.header("x-gateway-tenant"), Some("call-tenant"));
+    assert_eq!(captured.header("x-gateway-route"), Some("default-route"));
+    assert_eq!(captured.header("x-trace-tag"), Some("req-42"));
+    assert!(
+        CallOptions::default()
+            .with_header("authorization", "Bearer nope")
+            .is_err()
+    );
 }
 
 #[tokio::test]

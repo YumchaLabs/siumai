@@ -1,12 +1,13 @@
 use std::fmt;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicU64, Ordering};
 
 use async_trait::async_trait;
 use http::header::{AUTHORIZATION, HeaderName};
 use secrecy::{ExposeSecret, SecretString};
 use siumai_core::{Error, ErrorKind};
 use siumai_transport::{
-    AuthApplier, AuthContext, AuthRefresh, CredentialPatch, RequestBuildError,
+    AuthApplier, AuthContext, AuthRefresh, CredentialPatch, CredentialRevision, RequestBuildError,
     sensitive_bearer_header_value, sensitive_header_value,
 };
 use thiserror::Error as ThisError;
@@ -86,7 +87,10 @@ impl VertexGeminiCredential {
             Self::AccessToken(value) => {
                 VertexGeminiAuth::Bearer(VertexGeminiAccessToken::new(value)?)
             }
-            Self::Dynamic(source) => VertexGeminiAuth::Dynamic(source),
+            Self::Dynamic(source) => VertexGeminiAuth::Dynamic {
+                source,
+                revision: AtomicU64::new(1),
+            },
             Self::ExpressApiKey(key) => {
                 validate_api_key(&key)?;
                 VertexGeminiAuth::ApiKey(key)
@@ -108,31 +112,47 @@ impl fmt::Debug for VertexGeminiCredential {
 
 enum VertexGeminiAuth {
     Bearer(VertexGeminiAccessToken),
-    Dynamic(Arc<dyn VertexGeminiTokenSource>),
+    Dynamic {
+        source: Arc<dyn VertexGeminiTokenSource>,
+        revision: AtomicU64,
+    },
     ApiKey(SecretString),
 }
 
 #[async_trait]
 impl AuthApplier for VertexGeminiAuth {
+    fn supports_refresh(&self) -> bool {
+        matches!(self, Self::Dynamic { .. })
+    }
+
     async fn apply(
         &self,
         _context: AuthContext<'_>,
-        _refresh: AuthRefresh,
+        refresh: AuthRefresh,
     ) -> Result<CredentialPatch, Error> {
         match self {
             Self::Bearer(token) => token.patch(),
             Self::ApiKey(key) => api_key_patch(key),
-            Self::Dynamic(source) => source
-                .token()
-                .await
-                .map_err(|source| {
-                    Error::new(
-                        ErrorKind::Authentication,
-                        "Vertex Gemini token source failed",
-                    )
-                    .with_source(source)
-                })?
-                .patch(),
+            Self::Dynamic { source, revision } => {
+                let generation = match refresh {
+                    AuthRefresh::Current => revision.load(Ordering::Acquire),
+                    AuthRefresh::AfterUnauthorized { .. } => {
+                        revision.fetch_add(1, Ordering::AcqRel).saturating_add(1)
+                    }
+                };
+                source
+                    .token()
+                    .await
+                    .map_err(|source| {
+                        Error::new(
+                            ErrorKind::Authentication,
+                            "Vertex Gemini token source failed",
+                        )
+                        .with_source(source)
+                    })?
+                    .patch()
+                    .map(|patch| patch.with_revision(CredentialRevision::new(generation)))
+            }
         }
         .map_err(|source| {
             Error::new(

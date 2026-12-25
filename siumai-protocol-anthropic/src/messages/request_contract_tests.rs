@@ -1457,3 +1457,228 @@ fn on_demand_compaction_normalizes_blank_instructions_and_rejects_thread() {
         assert_eq!(encode_request(&model, &request, &options).is_ok(), accepted);
     }
 }
+
+#[test]
+fn portable_tool_spec_fields_generation_controls_and_disable_parallel_encode_cleanly() {
+    use siumai_core::{MediaPart, ToolOutcome, ToolResult, ToolResultPart};
+
+    let model = ModelId::new("future-model").unwrap();
+    let tool = ToolSpec::new(
+        "lookup",
+        Some("Find an item".to_string()),
+        json!({"type": "object", "properties": {"city": {"type": "string"}}}),
+    )
+    .unwrap()
+    .with_strict(true)
+    .with_input_examples(vec![json!({"city": "Tokyo"})])
+    .unwrap()
+    .with_allowed_callers(["direct", "code_execution_20260521"])
+    .unwrap();
+
+    let mut req = LanguageRequest::new(vec![
+        Message::user("Lookup"),
+        Message::new(
+            MessageRole::Assistant,
+            [ContentPart::ToolCall(
+                siumai_core::ToolCall::local("toolu_1", "lookup", json!({"city": "Tokyo"}))
+                    .unwrap(),
+            )],
+        ),
+        Message::new(
+            MessageRole::Tool,
+            [ContentPart::ToolResult(ToolResult {
+                call_id: "toolu_1".to_string(),
+                name: "lookup".to_string(),
+                outcome: ToolOutcome::Parts {
+                    parts: vec![
+                        ToolResultPart::text("summary"),
+                        ToolResultPart::media(MediaPart::bytes("image/png", vec![1, 2, 3])),
+                        ToolResultPart::json(json!({"temp": 22})),
+                    ],
+                },
+            })],
+        ),
+    ])
+    .with_tools([tool]);
+    req.generation.max_output_tokens = Some(512);
+    req.generation.top_k = Some(32);
+
+    let options = MessagesRequestOptions::new(false)
+        .with_disable_parallel_tool_use(true)
+        .with_thinking(ThinkingConfig::adaptive())
+        .with_thinking_prefix_mismatch_behavior(super::ThinkingPrefixMismatchBehavior::DropBlock);
+    let body = encode_request(&model, &req, &options).unwrap();
+    assert_eq!(body["top_k"], 32);
+    assert_eq!(body["tools"][0]["strict"], true);
+    assert_eq!(
+        body["tools"][0]["input_examples"],
+        json!([{"city": "Tokyo"}])
+    );
+    assert_eq!(
+        body["tools"][0]["allowed_callers"],
+        json!(["direct", "code_execution_20260521"])
+    );
+    assert_eq!(
+        body["tool_choice"],
+        json!({"type": "auto", "disable_parallel_tool_use": true})
+    );
+    assert_eq!(
+        body["thinking"],
+        json!({"type": "adaptive", "block_binding": {"prefix_mismatch_behavior": "drop_block"}})
+    );
+    assert_eq!(
+        body["messages"][2]["content"][0]["content"],
+        json!([
+            {"type": "text", "text": "summary"},
+            {"type": "image", "source": {"type": "base64", "media_type": "image/png", "data": "AQID"}},
+            {"type": "text", "text": "{\"temp\":22}"}
+        ])
+    );
+
+    let mut bad_presence = req.clone();
+    bad_presence.generation.presence_penalty = Some(0.5);
+    assert!(matches!(
+        encode_request(&model, &bad_presence, &MessagesRequestOptions::new(false)),
+        Err(MessagesCodecError::Unsupported {
+            feature: "presence_penalty"
+        })
+    ));
+
+    let mut bad_freq = req.clone();
+    bad_freq.generation.frequency_penalty = Some(0.5);
+    assert!(matches!(
+        encode_request(&model, &bad_freq, &MessagesRequestOptions::new(false)),
+        Err(MessagesCodecError::Unsupported {
+            feature: "frequency_penalty"
+        })
+    ));
+
+    let mut bad_caller = req.clone();
+    bad_caller.tools = vec![
+        ToolSpec::new("lookup", None, json!({"type": "object"}))
+            .unwrap()
+            .with_allowed_callers(["unknown_caller"])
+            .unwrap(),
+    ];
+    assert!(matches!(
+        encode_request(&model, &bad_caller, &MessagesRequestOptions::new(false)),
+        Err(MessagesCodecError::InvalidOption {
+            field: "tools.allowed_callers",
+            ..
+        })
+    ));
+
+    let mut none_choice = req;
+    none_choice.tool_choice = Some(ToolChoice::None);
+    assert!(matches!(
+        encode_request(
+            &model,
+            &none_choice,
+            &MessagesRequestOptions::new(false).with_disable_parallel_tool_use(true),
+        ),
+        Err(MessagesCodecError::InvalidOption {
+            field: "tool_choice.disable_parallel_tool_use",
+            ..
+        })
+    ));
+}
+
+#[test]
+fn mcp_tool_listing_and_code_execution_20260521_replay_with_complete_scope() {
+    use siumai_core::{
+        ApiModeId, OpaqueProviderItem, PlatformId, ProtocolId, ProviderId, ProviderItemRelation,
+        ProviderProvenance, ProviderScope, ReplayDomain, ReplayDomainId,
+    };
+
+    let scope = ProviderScope::new(ProviderId::new("anthropic").unwrap())
+        .with_platform(PlatformId::new("anthropic-api").unwrap())
+        .with_protocol(ProtocolId::new(super::PROTOCOL_ID).unwrap())
+        .with_api_mode(ApiModeId::new(super::API_MODE_ID).unwrap())
+        .with_replay_domain(
+            ReplayDomain::official(ReplayDomainId::new("anthropic-api").unwrap())
+                .with_caller_scope(ReplayDomainId::new("acct-1").unwrap()),
+        );
+    let model = ModelId::new("future-model").unwrap();
+    let provenance = ProviderProvenance::from_scope(&scope, model.clone()).unwrap();
+
+    let listing_block = json!({
+        "type": "mcp_tool_listing",
+        "mcp_server_name": "docs",
+        "tools": [{"name": "search_docs", "input_schema": {"type": "object"}}]
+    });
+    let listing_item = OpaqueProviderItem::builder(
+        provenance.clone(),
+        super::OPAQUE_CONTENT_BLOCK_KIND,
+        listing_block.clone(),
+    )
+    .build()
+    .unwrap();
+
+    let tool_use_block = json!({
+        "type": "tool_use",
+        "id": "toolu_ce_1",
+        "name": "fetch_data",
+        "input": {"id": 7},
+        "caller": {"type": "code_execution_20260521", "tool_id": "srvtoolu_ce_1"}
+    });
+    let tool_use_item = OpaqueProviderItem::builder(
+        provenance,
+        super::OPAQUE_CONTENT_BLOCK_KIND,
+        tool_use_block.clone(),
+    )
+    .item_id("toolu_ce_1")
+    .relation(ProviderItemRelation::caller("srvtoolu_ce_1").unwrap())
+    .build()
+    .unwrap();
+
+    let mut req = LanguageRequest::new(vec![
+        Message::user("run"),
+        Message::new(
+            MessageRole::Assistant,
+            [
+                ContentPart::ProviderOpaque(listing_item),
+                ContentPart::ToolCall(
+                    siumai_core::ToolCall::local("toolu_ce_1", "fetch_data", json!({"id": 7}))
+                        .unwrap(),
+                ),
+                ContentPart::ProviderOpaque(tool_use_item),
+            ],
+        ),
+        Message::user("continue"),
+    ]);
+    req.generation.max_output_tokens = Some(128);
+
+    let encoded =
+        super::encode_request_for_scope(&scope, &model, &req, &MessagesRequestOptions::new(false))
+            .unwrap();
+    assert_eq!(
+        encoded["messages"][1]["content"],
+        json!([listing_block, tool_use_block])
+    );
+}
+
+#[test]
+fn thinking_block_binding_rejects_missing_disabled_and_between_tools_thinking() {
+    let model = ModelId::new("claude-opus-5-6").unwrap();
+    let mut req = LanguageRequest::new(vec![Message::user("hi")]);
+    req.generation.max_output_tokens = Some(1_024);
+
+    for bad_options in [
+        MessagesRequestOptions::new(false)
+            .with_thinking_block_binding(super::ThinkingBlockBinding::drop_block()),
+        MessagesRequestOptions::new(false)
+            .with_thinking(ThinkingConfig::Disabled)
+            .with_thinking_block_binding(super::ThinkingBlockBinding::error()),
+        MessagesRequestOptions::new(false)
+            .with_thinking(ThinkingConfig::BetweenTools)
+            .with_thinking_block_binding(super::ThinkingBlockBinding::drop_block()),
+    ] {
+        assert!(matches!(
+            encode_request(&model, &req, &bad_options),
+            Err(MessagesCodecError::InvalidOption {
+                field: "thinking.block_binding",
+                ..
+            })
+        ));
+    }
+}

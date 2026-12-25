@@ -5,7 +5,7 @@ use serde_json::{Map, Value, json};
 use siumai_core::{
     ContentPart, Error, ExecutionOwner, LanguageRequest, MediaData, MediaPart, Message,
     MessageRole, ModelId, OpaqueProviderItem, ProviderScope, ReasoningEffort, ToolChoice,
-    ToolOutcome, ToolResult, ToolSpec,
+    ToolOutcome, ToolResult, ToolResultPart, ToolSpec,
 };
 
 use super::annotations::{
@@ -22,13 +22,16 @@ use super::native_content::{
 };
 use super::options::{
     AnthropicTool, McpServer, McpToolConfig, MessagesContainer, MessagesRequestOptions,
-    MessagesTokenCountOptions, OutputEffort, ServerFallback, ServerFallbacks, ThinkingConfig,
-    TokenTaskBudget, ToolCaller, UserLocation, compact_field, validate_tool_node_options,
+    MessagesTokenCountOptions, OutputEffort, ServerFallback, ServerFallbacks, ThinkingBlockBinding,
+    ThinkingConfig, TokenTaskBudget, ToolCaller, UserLocation, compact_field,
+    validate_tool_node_options,
 };
 use super::rules::{CacheControlWireStyle, MessagesEncodingRules, MidConversationSystemEncoding};
 use super::{MessagesCodecError, OPAQUE_CONTENT_BLOCK_KIND};
 
 const MAX_CACHE_BREAKPOINTS: usize = 4;
+const MAX_TOOL_INPUT_EXAMPLES: usize = 64;
+const MAX_TOOL_RESULT_PARTS: usize = 256;
 
 /// Return the sentinel JSON Schema used for Anthropic-defined tool anchors.
 ///
@@ -319,8 +322,12 @@ fn encode_count_tokens_request_with_optional_scope(
             encode_cache_control(cache_control, cache_style)?,
         );
     }
-    if let Some(thinking) = thinking {
-        body.insert("thinking".to_string(), encode_thinking(thinking));
+    if let Some(thinking) = encode_thinking_with_binding(
+        thinking,
+        options.thinking_block_binding,
+        "thinking.block_binding",
+    )? {
+        body.insert("thinking".to_string(), thinking);
     }
     if let Some(speed) = options.speed {
         body.insert(
@@ -371,6 +378,21 @@ fn validate_count_tokens_generation_fields(
     if request.generation.seed.is_some() {
         return Err(MessagesCodecError::Unsupported {
             feature: "seed in token-count requests",
+        });
+    }
+    if request.generation.top_k.is_some() {
+        return Err(MessagesCodecError::Unsupported {
+            feature: "top_k in token-count requests",
+        });
+    }
+    if request.generation.presence_penalty.is_some() {
+        return Err(MessagesCodecError::Unsupported {
+            feature: "presence_penalty in token-count requests",
+        });
+    }
+    if request.generation.frequency_penalty.is_some() {
+        return Err(MessagesCodecError::Unsupported {
+            feature: "frequency_penalty in token-count requests",
         });
     }
     Ok(())
@@ -460,6 +482,18 @@ fn encode_request_with_optional_scope(
             feature: "deterministic seed control",
         });
     }
+    if request.generation.presence_penalty.is_some() {
+        return Err(MessagesCodecError::Unsupported {
+            feature: "presence_penalty",
+        });
+    }
+    if request.generation.frequency_penalty.is_some() {
+        return Err(MessagesCodecError::Unsupported {
+            feature: "frequency_penalty",
+        });
+    }
+    let effective_block_binding = options.resolved_thinking_block_binding()?;
+    let effective_disable_parallel_tool_use = options.resolved_disable_parallel_tool_use()?;
     let temperature_maximum = rules.temperature().maximum();
     if request
         .generation
@@ -511,6 +545,20 @@ fn encode_request_with_optional_scope(
             reason: "requires at least one model-visible tool",
         });
     }
+    if effective_disable_parallel_tool_use.is_some() {
+        if matches!(request.tool_choice, Some(ToolChoice::None)) {
+            return Err(MessagesCodecError::InvalidOption {
+                field: "tool_choice.disable_parallel_tool_use",
+                reason: "cannot be combined with ToolChoice::None",
+            });
+        }
+        if tools.is_empty() {
+            return Err(MessagesCodecError::InvalidOption {
+                field: "tool_choice.disable_parallel_tool_use",
+                reason: "requires at least one model-visible tool",
+            });
+        }
+    }
 
     validate_cache_breakpoints(
         &tools,
@@ -534,7 +582,7 @@ fn encode_request_with_optional_scope(
     if let Some(top_p) = request.generation.top_p {
         body.insert("top_p".to_string(), Value::from(top_p));
     }
-    if let Some(top_k) = options.top_k {
+    if let Some(top_k) = options.top_k.or(request.generation.top_k.map(u64::from)) {
         body.insert("top_k".to_string(), Value::from(top_k));
     }
     if !request.generation.stop_sequences.is_empty() {
@@ -547,8 +595,11 @@ fn encode_request_with_optional_scope(
     if !tools.is_empty() {
         body.insert("tools".to_string(), Value::Array(tools));
     }
-    if let Some(tool_choice) = &request.tool_choice {
-        body.insert("tool_choice".to_string(), encode_tool_choice(tool_choice)?);
+    if let Some(tool_choice) = encode_tool_choice_with_parallel(
+        request.tool_choice.as_ref(),
+        effective_disable_parallel_tool_use,
+    )? {
+        body.insert("tool_choice".to_string(), tool_choice);
     }
     let (effective_thinking, effective_output_effort) = resolve_reasoning(
         request.generation.reasoning,
@@ -568,8 +619,12 @@ fn encode_request_with_optional_scope(
             json!({ "user_id": metadata.user_id() }),
         );
     }
-    if let Some(thinking) = effective_thinking {
-        body.insert("thinking".to_string(), encode_thinking(thinking));
+    if let Some(thinking) = encode_thinking_with_binding(
+        effective_thinking,
+        effective_block_binding,
+        "thinking.block_binding",
+    )? {
+        body.insert("thinking".to_string(), thinking);
     }
     if let Some(fallbacks) = &options.fallbacks {
         body.insert("fallbacks".to_string(), encode_fallbacks(fallbacks)?);
@@ -619,7 +674,15 @@ fn encode_request_with_optional_scope(
             serde_json::to_value(mcp_servers).map_err(MessagesCodecError::JsonEncode)?,
         );
     }
-    body.extend(options.extra.clone());
+    for (key, value) in &options.extra {
+        if matches!(
+            key.as_str(),
+            "thinking_block_binding" | "disable_parallel_tool_use"
+        ) {
+            continue;
+        }
+        body.insert(key.clone(), value.clone());
+    }
     let body = Value::Object(body);
     validate_compaction_request(&body)?;
     Ok(body)
@@ -1195,11 +1258,12 @@ fn encode_tool_result(result: &ToolResult) -> Result<Value, MessagesCodecError> 
                 || serde_json::to_string(value).map_err(MessagesCodecError::JsonEncode),
                 |value| Ok(value.to_string()),
             )?;
-            (content, false)
+            (Value::String(content), false)
         }
-        ToolOutcome::Denied { reason } => (reason.clone(), true),
-        ToolOutcome::ExecutionFailed { message, .. } => (message.clone(), true),
-        ToolOutcome::Cancelled { reason } => (reason.clone(), true),
+        ToolOutcome::Parts { parts } => (encode_tool_result_parts(parts)?, false),
+        ToolOutcome::Denied { reason } => (Value::String(reason.clone()), true),
+        ToolOutcome::ExecutionFailed { message, .. } => (Value::String(message.clone()), true),
+        ToolOutcome::Cancelled { reason } => (Value::String(reason.clone()), true),
         _ => {
             return Err(MessagesCodecError::Unsupported {
                 feature: "this tool outcome",
@@ -1212,11 +1276,41 @@ fn encode_tool_result(result: &ToolResult) -> Result<Value, MessagesCodecError> 
         "tool_use_id".to_string(),
         Value::String(result.call_id.clone()),
     );
-    block.insert("content".to_string(), Value::String(content));
+    block.insert("content".to_string(), content);
     if is_error {
         block.insert("is_error".to_string(), Value::Bool(true));
     }
     Ok(Value::Object(block))
+}
+
+fn encode_tool_result_parts(parts: &[ToolResultPart]) -> Result<Value, MessagesCodecError> {
+    if parts.is_empty() || parts.len() > MAX_TOOL_RESULT_PARTS {
+        return Err(MessagesCodecError::InvalidOption {
+            field: "messages.tool_result.content",
+            reason: "must contain between one and 256 tool result parts",
+        });
+    }
+    let mut blocks = Vec::with_capacity(parts.len());
+    for part in parts {
+        match part {
+            ToolResultPart::Text { text } => {
+                blocks.push(json!({ "type": "text", "text": text }));
+            }
+            ToolResultPart::Media(media) => {
+                blocks.push(encode_media(media, false)?);
+            }
+            ToolResultPart::Json { value } => {
+                let text = serde_json::to_string(value).map_err(MessagesCodecError::JsonEncode)?;
+                blocks.push(json!({ "type": "text", "text": text }));
+            }
+            _ => {
+                return Err(MessagesCodecError::Unsupported {
+                    feature: "this tool result part",
+                });
+            }
+        }
+    }
+    Ok(Value::Array(blocks))
 }
 
 fn encode_opaque_item(
@@ -1424,6 +1518,15 @@ fn validate_maintained_hosted_identity(
             validate_caller_relation(item, value.caller())?;
             validate_relation_kinds(item, &["caller"])
         }
+        AnthropicHostedToolBlockRef::McpToolListing(_) => {
+            if item.item_id().is_some() {
+                return Err(MessagesCodecError::InvalidOption {
+                    field: "messages.native.item_id",
+                    reason: "MCP tool listing blocks do not carry a retained item ID",
+                });
+            }
+            validate_relation_kinds(item, &[])
+        }
         AnthropicHostedToolBlockRef::Result(value) => {
             validate_single_relation(item, "related_item", value.tool_use_id())?;
             validate_caller_relation(item, value.caller())?;
@@ -1605,8 +1708,14 @@ fn encode_tools(
         .iter()
         .map(|tool| {
             let mut tool_options = resolver.resolve_tool(tool.annotations())?;
+            merge_portable_tool_spec_options(tool, &mut tool_options)?;
             let anthropic_tool = tool_options.anthropic_tool();
             if let Some(anthropic_tool) = anthropic_tool {
+                if !tool.input_examples().is_empty() {
+                    return Err(MessagesCodecError::Unsupported {
+                        feature: "input_examples on Anthropic-defined tools",
+                    });
+                }
                 validate_tool_node_options(&tool_options, Some(anthropic_tool))?;
                 validate_anthropic_tool_anchor(tool, anthropic_tool)?;
                 return encode_anthropic_tool(anthropic_tool, &tool_options, cache_style);
@@ -1724,11 +1833,70 @@ fn encode_function_tool(
         );
     }
     encoded.insert("input_schema".to_string(), tool.input_schema().clone());
+    if !tool.input_examples().is_empty() {
+        validate_tool_input_examples(tool.input_examples())?;
+        encoded.insert(
+            "input_examples".to_string(),
+            Value::Array(tool.input_examples().to_vec()),
+        );
+    }
     if let Some(eager) = options.eager_input_streaming() {
         encoded.insert("eager_input_streaming".to_string(), Value::Bool(eager));
     }
     apply_common_tool_options(&mut encoded, options, cache_style)?;
     Ok(Value::Object(encoded))
+}
+
+fn merge_portable_tool_spec_options(
+    tool: &ToolSpec,
+    options: &mut super::ToolNodeOptions,
+) -> Result<(), MessagesCodecError> {
+    if let Some(strict) = tool.strict() {
+        if options.strict().is_some_and(|existing| existing != strict) {
+            return Err(MessagesCodecError::InvalidOption {
+                field: "tools.strict",
+                reason: "conflicts with provider tool annotation",
+            });
+        }
+        *options = options.clone().with_strict(strict);
+    }
+    if !tool.allowed_callers().is_empty() {
+        let mut parsed = Vec::with_capacity(tool.allowed_callers().len());
+        for caller in tool.allowed_callers() {
+            let parsed_caller =
+                ToolCaller::from_wire_str(caller).ok_or(MessagesCodecError::InvalidOption {
+                    field: "tools.allowed_callers",
+                    reason: "contains an unsupported Anthropic tool caller",
+                })?;
+            parsed.push(parsed_caller);
+        }
+        if !options.allowed_callers().is_empty() && options.allowed_callers() != parsed.as_slice() {
+            return Err(MessagesCodecError::InvalidOption {
+                field: "tools.allowed_callers",
+                reason: "conflicts with provider tool annotation",
+            });
+        }
+        *options = options.clone().with_allowed_callers(parsed);
+    }
+    Ok(())
+}
+
+fn validate_tool_input_examples(examples: &[Value]) -> Result<(), MessagesCodecError> {
+    if examples.len() > MAX_TOOL_INPUT_EXAMPLES {
+        return Err(MessagesCodecError::InvalidOption {
+            field: "tools.input_examples",
+            reason: "must contain at most 64 examples",
+        });
+    }
+    for example in examples {
+        if !example.is_object() {
+            return Err(MessagesCodecError::InvalidOption {
+                field: "tools.input_examples",
+                reason: "each input example must be a JSON object",
+            });
+        }
+    }
+    Ok(())
 }
 
 fn validate_anthropic_tool_anchor(
@@ -1994,6 +2162,33 @@ fn encode_tool_choice(choice: &ToolChoice) -> Result<Value, MessagesCodecError> 
     }
 }
 
+fn encode_tool_choice_with_parallel(
+    choice: Option<&ToolChoice>,
+    disable_parallel_tool_use: Option<bool>,
+) -> Result<Option<Value>, MessagesCodecError> {
+    let mut encoded = match choice {
+        Some(choice) => encode_tool_choice(choice)?,
+        None => {
+            let Some(disable) = disable_parallel_tool_use else {
+                return Ok(None);
+            };
+            return Ok(Some(json!({
+                "type": "auto",
+                "disable_parallel_tool_use": disable,
+            })));
+        }
+    };
+    if let Some(disable) = disable_parallel_tool_use
+        && let Some(object) = encoded.as_object_mut()
+    {
+        object.insert(
+            "disable_parallel_tool_use".to_string(),
+            Value::Bool(disable),
+        );
+    }
+    Ok(Some(encoded))
+}
+
 fn validate_toolset_choice(
     tools: &[Value],
     choice: Option<&ToolChoice>,
@@ -2065,20 +2260,49 @@ fn validate_toolset_choice(
     Ok(())
 }
 
-fn encode_thinking(thinking: ThinkingConfig) -> Value {
+fn encode_thinking_with_binding(
+    thinking: Option<ThinkingConfig>,
+    block_binding: Option<ThinkingBlockBinding>,
+    binding_field: &'static str,
+) -> Result<Option<Value>, MessagesCodecError> {
+    if block_binding.is_some()
+        && !matches!(
+            thinking,
+            Some(ThinkingConfig::Enabled { .. } | ThinkingConfig::Adaptive { .. })
+        )
+    {
+        return Err(MessagesCodecError::InvalidOption {
+            field: binding_field,
+            reason: "requires enabled or adaptive thinking",
+        });
+    }
+    let Some(thinking) = thinking else {
+        return Ok(None);
+    };
     let mut encoded = match thinking {
-        ThinkingConfig::Disabled => return json!({ "type": "disabled" }),
-        ThinkingConfig::BetweenTools => return json!({ "type": "between_tools" }),
+        ThinkingConfig::Disabled => {
+            let mut map = Map::new();
+            map.insert("type".to_string(), Value::String("disabled".to_string()));
+            map
+        }
+        ThinkingConfig::BetweenTools => {
+            let mut map = Map::new();
+            map.insert(
+                "type".to_string(),
+                Value::String("between_tools".to_string()),
+            );
+            map
+        }
         ThinkingConfig::Enabled { budget_tokens, .. } => {
-            let mut encoded = Map::new();
-            encoded.insert("type".to_string(), Value::String("enabled".to_string()));
-            encoded.insert("budget_tokens".to_string(), Value::from(budget_tokens));
-            encoded
+            let mut map = Map::new();
+            map.insert("type".to_string(), Value::String("enabled".to_string()));
+            map.insert("budget_tokens".to_string(), Value::from(budget_tokens));
+            map
         }
         ThinkingConfig::Adaptive { .. } => {
-            let mut encoded = Map::new();
-            encoded.insert("type".to_string(), Value::String("adaptive".to_string()));
-            encoded
+            let mut map = Map::new();
+            map.insert("type".to_string(), Value::String("adaptive".to_string()));
+            map
         }
     };
     if let Some(display) = thinking.display() {
@@ -2087,7 +2311,15 @@ fn encode_thinking(thinking: ThinkingConfig) -> Value {
             Value::String(display.as_wire_str().to_string()),
         );
     }
-    Value::Object(encoded)
+    if let Some(binding) = block_binding {
+        encoded.insert(
+            "block_binding".to_string(),
+            json!({
+                "prefix_mismatch_behavior": binding.prefix_mismatch_behavior().as_wire_str(),
+            }),
+        );
+    }
+    Ok(Some(Value::Object(encoded)))
 }
 
 fn encode_output_config(
@@ -2160,8 +2392,12 @@ fn encode_fallback(fallback: &ServerFallback) -> Result<Value, MessagesCodecErro
     if let Some(max_tokens) = fallback.max_tokens() {
         encoded.insert("max_tokens".to_string(), Value::from(max_tokens));
     }
-    if let Some(thinking) = fallback.thinking() {
-        encoded.insert("thinking".to_string(), encode_thinking(thinking));
+    if let Some(thinking) = encode_thinking_with_binding(
+        fallback.thinking(),
+        fallback.thinking_block_binding(),
+        "fallbacks[].thinking.block_binding",
+    )? {
+        encoded.insert("thinking".to_string(), thinking);
     }
     if let Some(output_config) = fallback.output_config()
         && let Some(output_config) =

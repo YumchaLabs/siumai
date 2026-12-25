@@ -3,10 +3,7 @@ use serde_json::Value;
 use siumai_core::{Error, ErrorKind};
 
 use crate::json::json_size;
-use crate::{
-    DEFAULT_JSON_RESPONSE_LIMIT_BYTES, DEFAULT_REQUEST_BODY_LIMIT_BYTES,
-    DEFAULT_SSE_EVENT_LIMIT_BYTES,
-};
+use crate::{DEFAULT_JSON_RESPONSE_LIMIT_BYTES, DEFAULT_REQUEST_BODY_LIMIT_BYTES};
 
 pub(crate) fn check_request_body(body: &[u8]) -> Result<(), Error> {
     if body.len() > DEFAULT_REQUEST_BODY_LIMIT_BYTES {
@@ -25,8 +22,12 @@ pub(crate) fn bounded_json(value: Value, limit_message: &'static str) -> Result<
     Ok(value)
 }
 
-pub(crate) fn bounded_frame(frame: Bytes, limit_message: &'static str) -> Result<Bytes, Error> {
-    if frame.len() > DEFAULT_SSE_EVENT_LIMIT_BYTES {
+pub(crate) fn bounded_frame_with_limit(
+    frame: Bytes,
+    limit: usize,
+    limit_message: &'static str,
+) -> Result<Bytes, Error> {
+    if frame.len() > limit {
         return Err(Error::new(ErrorKind::ResponseLimit, limit_message));
     }
     Ok(frame)

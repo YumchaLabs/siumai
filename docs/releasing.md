@@ -31,10 +31,11 @@ are the authorities for package versions; repository scripts must not maintain a
 version. These checks are deterministic and offline; credentialed provider tests are not a release
 prerequisite unless a maintainer explicitly authorizes the external calls.
 
-Pull requests run the fast suite followed by the full workspace suite across Ubuntu, macOS, and
-Windows. They also compile the facade without default features for bare, Registry-only, OpenAI,
+Pull requests run the full workspace suite across Ubuntu and Windows; hermetic macOS verification
+(`macos-26`) runs during the manual release workflow (`release-plz.yml`) before publishing. They
+also compile the facade without default features for bare, Registry-only, OpenAI,
 Anthropic, Google, Bedrock, all-provider, and combined Responses WebSocket/Realtime feature
-ownership paths, compile all 12 facade examples with their exact minimal Cargo features via
+ownership paths, compile all 14 facade examples with their exact minimal Cargo features via
 `scripts/test-workspace.py examples`, and run `facade_v2_contract` under `--no-default-features
 --features openai,anthropic,registry`. Together they protect the canonical concrete-to-erased
 construction path and provider-backed dispatch behavior. This remains a small fixed Cargo-native

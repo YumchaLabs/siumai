@@ -1,7 +1,10 @@
 //! Provider-neutral embedding facade.
 
+use std::collections::BTreeMap;
 use std::fmt;
 use std::sync::Arc;
+
+use futures::{StreamExt, stream};
 
 use crate::call::{
     CallState, FluentCall, check_deadline, define_call_wrapper, impl_fluent_call,
@@ -76,6 +79,7 @@ where
 
 /// Source that resolves into a shared [`EmbeddingModel`] handle for [`embed_text`] and [`embed_many`].
 pub trait EmbeddingModelSource: Send + 'static {
+    /// Resolve this source into a shared embedding model handle.
     fn resolve_embedding_model(self) -> Result<Arc<dyn EmbeddingModel>, Error>;
 }
 
@@ -89,9 +93,13 @@ impl_model_sources!(
 /// Result returned by [`embed_text`] for a single embedded text input.
 #[derive(Clone, PartialEq)]
 pub struct EmbedResult {
+    /// Dense embedding vector for the input text.
     pub embedding: Vec<f32>,
+    /// Token usage reported by the provider (with unknown counts preserved).
     pub usage: Usage,
+    /// Provider response metadata such as model ID and request ID.
     pub metadata: ResponseMetadata,
+    /// Non-fatal warnings emitted while encoding or decoding the request.
     pub warnings: Vec<Warning>,
 }
 
@@ -153,6 +161,11 @@ impl EmbedTextCall {
 impl_fluent_call!(EmbedTextCall, EmbedResult);
 
 /// Build one embedding request for a batch of text values in input order.
+///
+/// When the batch exceeds the model's declared [`crate::EmbeddingLimits::max_inputs`] (or an
+/// explicit [`EmbedManyCall::chunk_size`]), `embed_many` automatically splits the inputs
+/// into ordered chunks and executes up to [`EmbedManyCall::max_parallel_calls`] chunks
+/// concurrently, preserving input order and reconciling usage across chunks.
 pub fn embed_many(
     model: impl EmbeddingModelSource,
     values: impl IntoIterator<Item = impl Into<String>>,
@@ -161,6 +174,8 @@ pub fn embed_many(
         call: FluentCall::new(move || model.resolve_embedding_model()),
         values: values.into_iter().map(Into::into).collect(),
         dimensions: None,
+        max_parallel_calls: 1,
+        chunk_size: None,
     }
 }
 
@@ -170,6 +185,8 @@ pub struct EmbedManyCall {
     call: FluentCall<dyn EmbeddingModel>,
     values: Vec<String>,
     dimensions: Option<u32>,
+    max_parallel_calls: usize,
+    chunk_size: Option<usize>,
 }
 
 impl EmbedManyCall {
@@ -179,8 +196,31 @@ impl EmbedManyCall {
         self
     }
 
+    /// Cap concurrent chunk requests when splitting a large batch (values below 1 clamp to 1;
+    /// capped at 64 to keep concurrency bounded).
+    pub fn max_parallel_calls(mut self, max_parallel_calls: usize) -> Self {
+        self.max_parallel_calls = max_parallel_calls.clamp(1, 64);
+        self
+    }
+
+    /// Override the maximum number of inputs per request chunk.
+    ///
+    /// When the model also declares [`crate::EmbeddingLimits::max_inputs`], the smaller positive cap
+    /// is used so requests never exceed provider limits.
+    pub fn chunk_size(mut self, chunk_size: usize) -> Self {
+        self.chunk_size = Some(chunk_size);
+        self
+    }
+
     async fn execute(self) -> Result<EmbeddingResponse, Error> {
-        embed_values(self.call, self.values, self.dimensions).await
+        embed_many_chunked(
+            self.call,
+            self.values,
+            self.dimensions,
+            self.chunk_size,
+            self.max_parallel_calls,
+        )
+        .await
     }
 }
 
@@ -199,4 +239,123 @@ async fn embed_values(
     let (model, options) = call.resolve()?;
     let state = CallState::with_base_options(model.as_ref(), request, options);
     EmbeddingCall { state }.embed().await
+}
+
+async fn embed_many_chunked(
+    call: FluentCall<dyn EmbeddingModel>,
+    values: Vec<String>,
+    dimensions: Option<u32>,
+    requested_chunk_size: Option<usize>,
+    max_parallel_calls: usize,
+) -> Result<EmbeddingResponse, Error> {
+    if values.is_empty() {
+        return Err(Error::invalid_input(
+            "embedding request requires at least one input",
+        ));
+    }
+    if values.iter().any(|value| value.trim().is_empty()) {
+        return Err(Error::invalid_input("embedding inputs must not be empty"));
+    }
+    if dimensions == Some(0) {
+        return Err(Error::invalid_input(
+            "embedding dimensions must be greater than zero",
+        ));
+    }
+    if requested_chunk_size == Some(0) {
+        return Err(Error::invalid_input(
+            "embedding chunk_size must be greater than zero",
+        ));
+    }
+    let (model, options) = call.resolve_for_dispatch()?;
+    let model_max_inputs = model.limits().max_inputs;
+    let effective_chunk_size = match (requested_chunk_size, model_max_inputs) {
+        (Some(req), Some(limit)) => Some(req.min(limit)),
+        (Some(req), None) => Some(req),
+        (None, Some(limit)) => Some(limit),
+        (None, None) => None,
+    };
+
+    if effective_chunk_size.is_none_or(|limit| values.len() <= limit) {
+        let mut request = EmbeddingRequest::new(values)?;
+        if let Some(dimensions) = dimensions {
+            request = request.with_dimensions(dimensions)?;
+        }
+        let state = CallState::with_base_options(model.as_ref(), request, options);
+        return EmbeddingCall { state }.embed().await;
+    }
+
+    let chunk_size = effective_chunk_size.unwrap().max(1);
+    let mut chunks = Vec::new();
+    let mut iter = values.into_iter();
+    loop {
+        let chunk: Vec<String> = iter.by_ref().take(chunk_size).collect();
+        if chunk.is_empty() {
+            break;
+        }
+        chunks.push(chunk);
+    }
+
+    let chunk_count = chunks.len();
+    let mut ordered: Vec<Option<EmbeddingResponse>> = vec![None; chunk_count];
+    let batch_cancellation = options.cancellation().child();
+    let chunk_options = options.with_cancellation(batch_cancellation.clone());
+    let mut tasks = stream::iter(chunks.into_iter().enumerate().map(|(index, chunk)| {
+        let model = Arc::clone(&model);
+        let options = chunk_options.clone();
+        async move {
+            let mut request = EmbeddingRequest::new(chunk)?;
+            if let Some(dimensions) = dimensions {
+                request = request.with_dimensions(dimensions)?;
+            }
+            let state = CallState::with_base_options(model.as_ref(), request, options);
+            let response = EmbeddingCall { state }.embed().await?;
+            Ok::<(usize, EmbeddingResponse), Error>((index, response))
+        }
+    }))
+    .buffer_unordered(max_parallel_calls.max(1));
+
+    while let Some(result) = tasks.next().await {
+        match result {
+            Ok((index, response)) => ordered[index] = Some(response),
+            Err(error) => {
+                batch_cancellation.cancel();
+                return Err(error);
+            }
+        }
+    }
+
+    let mut embeddings = Vec::new();
+    let mut warnings = Vec::new();
+    let mut metadata = ResponseMetadata::default();
+    let mut usage: Option<Usage> = None;
+    let mut provider = BTreeMap::new();
+
+    for response in ordered.into_iter().flatten() {
+        embeddings.extend(response.embeddings);
+        warnings.extend(response.warnings);
+        if metadata.model.is_none() {
+            metadata.model = response.metadata.model;
+        }
+        if metadata.response_id.is_none() {
+            metadata.response_id = response.metadata.response_id;
+        }
+        if metadata.request_id.is_none() {
+            metadata.request_id = response.metadata.request_id;
+        }
+        usage = Some(match usage {
+            None => response.usage,
+            Some(existing) => existing.checked_add(&response.usage),
+        });
+        if provider.is_empty() {
+            provider = response.provider;
+        }
+    }
+
+    Ok(EmbeddingResponse {
+        embeddings,
+        metadata,
+        usage: usage.unwrap_or_default(),
+        warnings,
+        provider,
+    })
 }

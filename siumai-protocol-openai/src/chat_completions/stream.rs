@@ -1,25 +1,84 @@
-use std::collections::BTreeMap;
+use std::collections::{BTreeMap, BTreeSet};
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use siumai_core::{
-    Citation, ContentPart, DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT,
-    DEFAULT_TOOL_INPUT_BYTE_LIMIT, DecoderLifecycle, Error, ErrorKind, ExecutionOwner,
-    LanguageStreamDecoder, LanguageStreamEvent, LanguageTermination, ModelId,
-    PartialLanguageOutput, PartialLanguageOutputPart, ProviderScope, ResponseDiagnostics,
-    StreamTerminal, ToolCall, Usage, UsageUpdate,
+    Citation, ContentPart, DEFAULT_OPAQUE_ITEM_LIMIT,
+    DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT, DEFAULT_TOOL_INPUT_BYTE_LIMIT,
+    DecoderLifecycle, Error, ErrorKind, ExecutionOwner, LanguageStreamDecoder, LanguageStreamEvent,
+    LanguageTermination, ModelId, PartialLanguageOutput, PartialLanguageOutputPart, ProviderScope,
+    ResponseDiagnostics, StreamTerminal, ToolCall, Usage, UsageUpdate,
 };
 
 use crate::openai_error::{SanitizedJsonError, classify_stream_error};
 
-use super::reasoning::ReasoningDetailsSnapshot;
-use super::response::{
-    build_response, decode_citations, decode_finish_reason, decode_usage, has_audio_output,
-    merge_response_metadata, merge_usage, parse_model, parse_tool_arguments,
-    preserve_audio_usage_scope, protocol_error, reasoning_text, reject_legacy_function_call,
-    selected_response_metadata, validate_citation_bounds, with_refusal_termination,
+use super::dialect::{ContentThinkingMode, ReasoningTokenAccounting};
+use super::reasoning::{
+    ReasoningDetailsAccumulator, merge_tool_call_extra_content, preserve_tool_call_extra_content,
 };
-use super::wire::{ChatStreamChunkWire, ToolCallDeltaWire};
+use super::response::{
+    build_response, decode_citations, decode_finish_reason, decode_usage, extract_thinking_text,
+    has_audio_output, merge_response_metadata, merge_usage, parse_model, parse_tool_arguments,
+    preserve_audio_usage_scope, protocol_error, reasoning_text, reject_legacy_function_call,
+    sanitize_citation_bounds, selected_response_metadata, synthesize_fallback_tool_call_id,
+    with_refusal_termination,
+};
+use super::wire::{ChatStreamChunkWire, ToolCallDeltaWire, UsageWire, WireMessageContent};
 use super::{ChatCompletionsDialect, ChatCompletionsStreamEndPolicy};
+
+const MAX_STREAM_TOOL_CALLS: usize = 256;
+
+#[derive(Debug, Default)]
+struct RawStreamUsageState {
+    prompt_tokens: Option<u64>,
+    completion_tokens: Option<u64>,
+    total_tokens: Option<u64>,
+    reasoning_tokens: Option<u64>,
+}
+
+impl RawStreamUsageState {
+    fn observe_and_reconcile(
+        &mut self,
+        wire: &UsageWire,
+        accounting: ReasoningTokenAccounting,
+        usage: &mut Usage,
+    ) {
+        if let Some(prompt) = wire.prompt_tokens {
+            self.prompt_tokens = Some(prompt);
+        }
+        if let Some(completion) = wire.completion_tokens {
+            self.completion_tokens = Some(completion);
+        }
+        if let Some(total) = wire.total_tokens {
+            self.total_tokens = Some(total);
+        }
+        if let Some(reasoning) = wire
+            .completion_tokens_details
+            .as_ref()
+            .and_then(|details| details.reasoning_tokens)
+        {
+            self.reasoning_tokens = Some(reasoning);
+        }
+        if accounting == ReasoningTokenAccounting::ExcludedFromCompletion {
+            if let (Some(completion), Some(reasoning)) =
+                (self.completion_tokens, self.reasoning_tokens)
+                && let Some(adjusted) = completion.checked_add(reasoning)
+            {
+                usage.output_tokens = siumai_core::UsageValue::Known(adjusted);
+            }
+            if let (Some(total), Some(reasoning)) = (self.total_tokens, self.reasoning_tokens)
+                && self
+                    .prompt_tokens
+                    .zip(self.completion_tokens)
+                    .and_then(|(prompt, completion)| prompt.checked_add(completion))
+                    == Some(total)
+                && let Some(adjusted) = total.checked_add(reasoning)
+            {
+                usage.total_tokens = siumai_core::UsageValue::Known(adjusted);
+            }
+            crate::usage::record_token_breakdown(usage);
+        }
+    }
+}
 
 /// Stateful Chat Completions stream decoder.
 ///
@@ -37,13 +96,18 @@ pub struct ChatCompletionsStreamDecoder {
     text_started: bool,
     reasoning: String,
     reasoning_started: bool,
-    reasoning_details: Option<ReasoningDetailsSnapshot>,
+    reasoning_details: Option<ReasoningDetailsAccumulator>,
     refusals: Vec<Option<String>>,
     citations: Vec<Citation>,
     tools: BTreeMap<u32, ToolAssembly>,
+    next_auto_tool_index: u32,
+    last_tool_index: Option<u32>,
     order: Vec<ContentOrder>,
     usage: Usage,
+    raw_usage: RawStreamUsageState,
     audio_output_observed: bool,
+    streamed_logprobs: Option<Value>,
+    streamed_audio: Option<Map<String, Value>>,
     response_metadata: BTreeMap<String, Value>,
     termination: Option<LanguageTermination>,
     response_diagnostics: ResponseDiagnostics,
@@ -81,6 +145,7 @@ struct ToolAssembly {
     id: Option<String>,
     name: Option<String>,
     arguments: String,
+    extra_content: Option<Value>,
     start_emitted: bool,
 }
 
@@ -106,9 +171,14 @@ impl ChatCompletionsStreamDecoder {
             refusals: Vec::new(),
             citations: Vec::new(),
             tools: BTreeMap::new(),
+            next_auto_tool_index: 0,
+            last_tool_index: None,
             order: Vec::new(),
             usage: Usage::default(),
+            raw_usage: RawStreamUsageState::default(),
             audio_output_observed: false,
+            streamed_logprobs: None,
+            streamed_audio: None,
             response_metadata: BTreeMap::new(),
             termination: None,
             response_diagnostics: ResponseDiagnostics::default(),
@@ -196,8 +266,13 @@ impl ChatCompletionsStreamDecoder {
                 .flatten()
         });
         if let Some(usage) = usage {
-            let update = decode_usage(usage, &self.dialect)?;
+            let update = decode_usage(usage.clone(), &self.dialect)?;
             merge_usage(&mut self.usage, update);
+            self.raw_usage.observe_and_reconcile(
+                &usage,
+                self.dialect.reasoning_token_accounting(),
+                &mut self.usage,
+            );
             preserve_audio_usage_scope(&mut self.usage, self.audio_output_observed);
             events.push(LanguageStreamEvent::Usage(UsageUpdate::snapshot(
                 self.usage.clone(),
@@ -210,33 +285,63 @@ impl ChatCompletionsStreamDecoder {
         };
 
         reject_legacy_function_call(&choice.delta.extra)?;
-        if let Some(delta) = reasoning_text(&choice.delta.extra, &self.dialect)? {
-            if !self.reasoning_started {
-                self.reasoning_started = true;
-                self.order.push(ContentOrder::Reasoning);
-                events.push(LanguageStreamEvent::ReasoningStart {
-                    id: "reasoning-0".to_string(),
-                });
-            }
-            self.reasoning.push_str(delta);
-            events.push(LanguageStreamEvent::ReasoningDelta {
-                id: "reasoning-0".to_string(),
-                delta: delta.to_string(),
-            });
+        if let Some(logprobs) = choice.logprobs.filter(|value| !value.is_null()) {
+            accumulate_logprobs(&mut self.streamed_logprobs, logprobs)?;
         }
-        if let Some(delta) = choice.delta.content.filter(|text| !text.is_empty()) {
-            if !self.text_started {
-                self.text_started = true;
-                self.order.push(ContentOrder::Text);
-                events.push(LanguageStreamEvent::TextStart {
-                    id: "text-0".to_string(),
-                });
+        if let Some(audio) = choice
+            .delta
+            .extra
+            .get("audio")
+            .filter(|value| !value.is_null())
+        {
+            accumulate_audio(&mut self.streamed_audio, audio)?;
+        }
+        if let Some(delta) = reasoning_text(&choice.delta.extra, &self.dialect)? {
+            self.push_reasoning_delta(delta, &mut events);
+        }
+        if let Some(content) = choice.delta.content {
+            match content {
+                WireMessageContent::Text(delta) => {
+                    if !delta.is_empty() {
+                        self.push_text_delta(delta, &mut events);
+                    }
+                }
+                WireMessageContent::Parts(parts) => {
+                    for part in parts {
+                        let Some(object) = part.as_object() else {
+                            continue;
+                        };
+                        match object.get("type").and_then(Value::as_str) {
+                            Some("text") => {
+                                if let Some(delta) = object
+                                    .get("text")
+                                    .and_then(Value::as_str)
+                                    .filter(|text| !text.is_empty())
+                                {
+                                    self.push_text_delta(delta.to_owned(), &mut events);
+                                }
+                            }
+                            Some("thinking")
+                                if self.dialect.content_thinking_mode()
+                                    != ContentThinkingMode::Disabled =>
+                            {
+                                if let Some(delta) =
+                                    extract_thinking_text(object).filter(|text| !text.is_empty())
+                                {
+                                    self.push_reasoning_delta(&delta, &mut events);
+                                }
+                            }
+                            Some("refusal") => {
+                                if let Some(reason) = object.get("refusal").and_then(Value::as_str)
+                                {
+                                    self.push_refusal_delta(reason.to_owned(), &mut events);
+                                }
+                            }
+                            _ => {}
+                        }
+                    }
+                }
             }
-            self.text.push_str(&delta);
-            events.push(LanguageStreamEvent::TextDelta {
-                id: "text-0".to_string(),
-                delta,
-            });
         }
         if let Some(annotations) = choice.delta.extra.get("annotations") {
             decode_citations(annotations, &mut self.citations)?;
@@ -245,27 +350,22 @@ impl ChatCompletionsStreamDecoder {
             && let Some(value) = choice.delta.extra.get(field)
             && !value.is_null()
         {
-            let snapshot = ReasoningDetailsSnapshot::response(value)?;
-            if self.reasoning_details.is_none() {
+            let was_empty = self.reasoning_details.is_none();
+            let accumulator = self
+                .reasoning_details
+                .get_or_insert_with(ReasoningDetailsAccumulator::default);
+            accumulator.push(value)?;
+            if was_empty {
                 self.order.push(ContentOrder::ReasoningDetails);
             }
-            self.reasoning_details = Some(snapshot);
         }
         if let Some(reason) = choice.delta.refusal {
-            if let Some(Some(existing)) = self.refusals.first_mut() {
-                existing.push_str(&reason);
-            } else {
-                self.refusals.push(Some(reason.clone()));
-                self.order.push(ContentOrder::Refusal(0));
-            }
-            events.push(LanguageStreamEvent::Refusal {
-                reason: Some(reason),
-            });
+            self.push_refusal_delta(reason, &mut events);
         }
         for call in choice.delta.tool_calls {
             self.apply_tool_delta(call, &mut events)?;
         }
-        if let Some(reason) = choice.finish_reason {
+        if let Some(reason) = choice.finish_reason.filter(|reason| !reason.is_empty()) {
             let termination = decode_finish_reason(&reason)?;
             if self
                 .termination
@@ -279,6 +379,48 @@ impl ChatCompletionsStreamDecoder {
             self.termination = Some(termination);
         }
         Ok(events)
+    }
+
+    fn push_text_delta(&mut self, delta: String, events: &mut Vec<LanguageStreamEvent>) {
+        if !self.text_started {
+            self.text_started = true;
+            self.order.push(ContentOrder::Text);
+            events.push(LanguageStreamEvent::TextStart {
+                id: "text-0".to_string(),
+            });
+        }
+        self.text.push_str(&delta);
+        events.push(LanguageStreamEvent::TextDelta {
+            id: "text-0".to_string(),
+            delta,
+        });
+    }
+
+    fn push_reasoning_delta(&mut self, delta: &str, events: &mut Vec<LanguageStreamEvent>) {
+        if !self.reasoning_started {
+            self.reasoning_started = true;
+            self.order.push(ContentOrder::Reasoning);
+            events.push(LanguageStreamEvent::ReasoningStart {
+                id: "reasoning-0".to_string(),
+            });
+        }
+        self.reasoning.push_str(delta);
+        events.push(LanguageStreamEvent::ReasoningDelta {
+            id: "reasoning-0".to_string(),
+            delta: delta.to_string(),
+        });
+    }
+
+    fn push_refusal_delta(&mut self, reason: String, events: &mut Vec<LanguageStreamEvent>) {
+        if let Some(Some(existing)) = self.refusals.first_mut() {
+            existing.push_str(&reason);
+        } else {
+            self.refusals.push(Some(reason.clone()));
+            self.order.push(ContentOrder::Refusal(0));
+        }
+        events.push(LanguageStreamEvent::Refusal {
+            reason: Some(reason),
+        });
     }
 
     fn observe_identity(
@@ -321,6 +463,52 @@ impl ChatCompletionsStreamDecoder {
         Ok(())
     }
 
+    fn resolve_tool_delta_index(&mut self, delta: &ToolCallDeltaWire) -> Result<u32, Error> {
+        if let Some(index) = delta.index {
+            self.next_auto_tool_index = self.next_auto_tool_index.max(index.saturating_add(1));
+            self.last_tool_index = Some(index);
+            return Ok(index);
+        }
+        if let Some(id) = delta.id.as_deref().filter(|value| !value.trim().is_empty())
+            && let Some((&existing_index, _)) = self
+                .tools
+                .iter()
+                .find(|(_, tool)| tool.id.as_deref() == Some(id))
+        {
+            self.last_tool_index = Some(existing_index);
+            return Ok(existing_index);
+        }
+        let has_id = delta
+            .id
+            .as_deref()
+            .is_some_and(|value| !value.trim().is_empty());
+        let delta_name = delta
+            .function
+            .as_ref()
+            .and_then(|function| function.name.as_deref())
+            .filter(|value| !value.trim().is_empty());
+        if !has_id && let Some(last_index) = self.last_tool_index {
+            let can_continue_last = self.tools.get(&last_index).is_some_and(|tool| {
+                delta_name.is_none() || tool.name.is_none() || tool.name.as_deref() == delta_name
+            });
+            if can_continue_last {
+                return Ok(last_index);
+            }
+        }
+        let mut index = self.next_auto_tool_index;
+        while self.tools.contains_key(&index) {
+            index = index.checked_add(1).ok_or_else(|| {
+                Error::new(
+                    ErrorKind::ResponseLimit,
+                    "Chat Completions tool call index exceeded its limit",
+                )
+            })?;
+        }
+        self.next_auto_tool_index = index.saturating_add(1);
+        self.last_tool_index = Some(index);
+        Ok(index)
+    }
+
     fn apply_tool_delta(
         &mut self,
         delta: ToolCallDeltaWire,
@@ -331,13 +519,20 @@ impl ChatCompletionsStreamDecoder {
                 "Chat Completions stream emitted a non-function tool call",
             ));
         }
-        let index = delta.index;
+        let index = self.resolve_tool_delta_index(&delta)?;
         let is_new = !self.tools.contains_key(&index);
+        if is_new && self.tools.len() >= MAX_STREAM_TOOL_CALLS {
+            return Err(Error::new(
+                ErrorKind::ResponseLimit,
+                "Chat Completions stream exceeded the maximum tool call count",
+            ));
+        }
         let tool = self.tools.entry(index).or_default();
         if is_new {
             self.order.push(ContentOrder::Tool(index));
         }
         merge_identity(&mut tool.id, delta.id, "tool call ID")?;
+        merge_tool_call_extra_content(&mut tool.extra_content, delta.extra_content)?;
         if let Some(function) = delta.function {
             merge_identity(&mut tool.name, function.name, "tool function name")?;
             let argument_delta = function.arguments.unwrap_or_default();
@@ -391,6 +586,16 @@ impl ChatCompletionsStreamDecoder {
             });
         }
 
+        let response_model = self
+            .response_model
+            .clone()
+            .unwrap_or_else(|| self.requested_model.clone());
+
+        let mut used_call_ids: BTreeSet<String> = self
+            .tools
+            .values()
+            .filter_map(|tool| tool.id.clone())
+            .collect();
         let mut completed_tools = BTreeMap::new();
         for (index, tool) in &self.tools {
             let Some(arguments) = parse_tool_arguments(
@@ -401,12 +606,13 @@ impl ChatCompletionsStreamDecoder {
             else {
                 continue;
             };
-            let id = tool.id.clone().ok_or_else(|| {
-                protocol_error("Chat Completions tool stream omitted its call ID")
-            })?;
             let name = tool.name.clone().ok_or_else(|| {
                 protocol_error("Chat Completions tool stream omitted its function name")
             })?;
+            let id = match tool.id.clone() {
+                Some(id) => id,
+                None => synthesize_fallback_tool_call_id(*index as usize, &mut used_call_ids),
+            };
             if !tool.start_emitted {
                 events.push(LanguageStreamEvent::ToolInputStart {
                     id: id.clone(),
@@ -420,7 +626,7 @@ impl ChatCompletionsStreamDecoder {
                     });
                 }
             }
-            let call = ToolCall::local(id, name, arguments).map_err(|source| {
+            let call = ToolCall::local(id.clone(), name, arguments).map_err(|source| {
                 Error::new(
                     ErrorKind::Protocol,
                     "Chat Completions stream violated the canonical tool contract",
@@ -428,17 +634,23 @@ impl ChatCompletionsStreamDecoder {
                 .with_source(source)
             })?;
             events.push(LanguageStreamEvent::ToolCall(call.clone()));
-            completed_tools.insert(*index, call);
+            let extra_opaque = tool
+                .extra_content
+                .clone()
+                .map(|extra| {
+                    preserve_tool_call_extra_content(&self.scope, &response_model, &id, extra)
+                })
+                .transpose()?;
+            if let Some(ref item) = extra_opaque {
+                events.push(LanguageStreamEvent::ProviderOpaque(item.clone()));
+            }
+            completed_tools.insert(*index, (call, extra_opaque));
         }
 
-        let response_model = self
-            .response_model
-            .clone()
-            .unwrap_or_else(|| self.requested_model.clone());
         let reasoning_details = self
             .reasoning_details
             .clone()
-            .map(|snapshot| snapshot.into_opaque(&self.scope, &response_model))
+            .map(|accumulator| accumulator.into_opaque(&self.scope, &response_model))
             .transpose()?;
         let mut content = Vec::new();
         for part in &self.order {
@@ -460,26 +672,36 @@ impl ChatCompletionsStreamDecoder {
                     reason: self.refusals[index].clone(),
                 }),
                 ContentOrder::Tool(index) => {
-                    if let Some(call) = completed_tools.get(&index) {
+                    if let Some((call, extra_opaque)) = completed_tools.get(&index) {
                         content.push(ContentPart::ToolCall(call.clone()));
+                        if let Some(item) = extra_opaque {
+                            content.push(ContentPart::ProviderOpaque(item.clone()));
+                        }
                     }
                 }
             }
         }
         // Annotations can arrive before the text they cite.
-        validate_citation_bounds(&self.citations, || self.text.chars().count())?;
+        sanitize_citation_bounds(&mut self.citations, || self.text.chars().count());
         for citation in self.citations.drain(..) {
             events.push(LanguageStreamEvent::Citation(citation.clone()));
             content.push(ContentPart::Citation(citation));
         }
         let termination = with_refusal_termination(termination, &content);
+        let mut final_metadata = self.response_metadata.clone();
+        if let Some(logprobs) = self.streamed_logprobs.clone() {
+            final_metadata.insert("logprobs".to_string(), logprobs);
+        }
+        if let Some(audio) = self.streamed_audio.clone() {
+            final_metadata.insert("audio".to_string(), Value::Object(audio));
+        }
         let response = build_response(
             self.response_id.clone(),
             response_model,
             content,
             termination,
             self.usage.clone(),
-            selected_response_metadata(&self.response_metadata)?,
+            selected_response_metadata(&final_metadata)?,
         )?;
         events.push(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
             response: Box::new(response),
@@ -583,12 +805,84 @@ fn append_tool_input(buffer: &mut String, delta: &str) -> Result<(), Error> {
     Ok(())
 }
 
+fn accumulate_logprobs(slot: &mut Option<Value>, incoming: Value) -> Result<(), Error> {
+    let mut candidate = slot.clone();
+    match (&mut candidate, incoming) {
+        (Some(Value::Object(existing)), Value::Object(delta)) => {
+            for (key, value) in delta {
+                if value.is_null() {
+                    continue;
+                }
+                match (existing.get_mut(&key), value) {
+                    (Some(Value::Array(items)), Value::Array(mut more)) => {
+                        items.append(&mut more);
+                    }
+                    (_, value) => {
+                        existing.insert(key, value);
+                    }
+                }
+            }
+        }
+        (target, value) => {
+            *target = Some(value);
+        }
+    }
+    if let Some(ref value) = candidate {
+        let encoded_bytes = serde_json::to_vec(value)
+            .map_err(|source| {
+                Error::new(ErrorKind::Protocol, "logprobs was not valid JSON").with_source(source)
+            })?
+            .len();
+        if encoded_bytes > DEFAULT_OPAQUE_ITEM_LIMIT {
+            return Err(Error::new(
+                ErrorKind::ResponseLimit,
+                "Chat Completions provider metadata exceeded its byte limit",
+            ));
+        }
+    }
+    *slot = candidate;
+    Ok(())
+}
+
+fn accumulate_audio(slot: &mut Option<Map<String, Value>>, incoming: &Value) -> Result<(), Error> {
+    let Some(delta) = incoming.as_object() else {
+        return Ok(());
+    };
+    let mut candidate = slot.clone().unwrap_or_default();
+    for (key, value) in delta {
+        if value.is_null() {
+            continue;
+        }
+        if matches!(key.as_str(), "data" | "transcript")
+            && let (Some(Value::String(existing)), Some(piece)) =
+                (candidate.get_mut(key), value.as_str())
+        {
+            existing.push_str(piece);
+            continue;
+        }
+        candidate.insert(key.clone(), value.clone());
+    }
+    let encoded_bytes = serde_json::to_vec(&candidate)
+        .map_err(|source| {
+            Error::new(ErrorKind::Protocol, "audio metadata was not valid JSON").with_source(source)
+        })?
+        .len();
+    if encoded_bytes > DEFAULT_OPAQUE_ITEM_LIMIT {
+        return Err(Error::new(
+            ErrorKind::ResponseLimit,
+            "Chat Completions provider metadata exceeded its byte limit",
+        ));
+    }
+    *slot = Some(candidate);
+    Ok(())
+}
+
 fn merge_identity(
     current: &mut Option<String>,
     incoming: Option<String>,
     _field: &'static str,
 ) -> Result<(), Error> {
-    let Some(incoming) = incoming.filter(|value| !value.is_empty()) else {
+    let Some(incoming) = incoming.filter(|value| !value.trim().is_empty()) else {
         return Ok(());
     };
     if current
@@ -1149,5 +1443,272 @@ mod tests {
                         == Some(Duration::from_secs(3))
         ));
         assert!(!format!("{events:?}").contains("stream-secret"));
+    }
+
+    #[test]
+    fn accumulates_incremental_reasoning_details_across_chunks_and_items() {
+        let mut decoder = minimax_decoder();
+        for chunk in [
+            serde_json::json!({
+                "id": "chat-rd-1",
+                "model": "MiniMax-M3",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "reasoning_details": [
+                            {"type": "reasoning.text", "id": "r0", "index": 0, "text": "step "}
+                        ]
+                    },
+                    "finish_reason": ""
+                }]
+            }),
+            serde_json::json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "reasoning_details": [
+                            {"type": "reasoning.text", "index": 0, "text": "one"},
+                            {"type": "reasoning.encrypted", "id": "r1", "index": 1, "data": "AA"}
+                        ]
+                    },
+                    "finish_reason": null
+                }]
+            }),
+            serde_json::json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "reasoning_details": [
+                            {"type": "reasoning.encrypted", "id": "r1", "index": 1, "data": "BB"}
+                        ],
+                        "content": "done"
+                    },
+                    "finish_reason": "stop"
+                }]
+            }),
+        ] {
+            decoder.decode(&chunk.to_string()).unwrap();
+        }
+        let terminal = decoder.decode("[DONE]").unwrap();
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+            terminal.last()
+        else {
+            panic!("expected completed terminal")
+        };
+        let details = response
+            .content()
+            .iter()
+            .find_map(|part| match part {
+                ContentPart::ProviderOpaque(item)
+                    if item.kind() == crate::chat_completions::REASONING_DETAILS_OPAQUE_KIND =>
+                {
+                    Some(item.data())
+                }
+                _ => None,
+            })
+            .expect("accumulated reasoning_details");
+        assert_eq!(details.as_array().unwrap().len(), 2);
+        assert_eq!(details[0]["text"], "step one");
+        assert_eq!(details[1]["data"], "AABB");
+    }
+
+    #[test]
+    fn stream_handles_optional_tool_index_empty_id_extra_content_thinking_parts_and_metadata() {
+        let scope = ProviderScope::new(ProviderId::new("compat").unwrap())
+            .with_platform(PlatformId::new("public-api").unwrap())
+            .with_protocol(ProtocolId::new("openai").unwrap())
+            .with_api_mode(ApiModeId::new("chat-completions").unwrap())
+            .with_replay_domain(ReplayDomain::custom(
+                ReplayDomainId::new("compat-stream-test").unwrap(),
+            ));
+        let mut decoder = ChatCompletionsStreamDecoder::new(
+            scope,
+            ModelId::new("compat-model").unwrap(),
+            ChatCompletionsDialect::openai_compatible(),
+        );
+        let first = decoder
+            .decode(
+                &serde_json::json!({
+                    "id": "chat-stream-compat",
+                    "model": "compat-model",
+                    "choices": [{
+                        "index": 0,
+                        "logprobs": {"content": [{"token": "你", "logprob": -0.2}]},
+                        "delta": {
+                            "refusal": false,
+                            "content": [
+                                {"type": "thinking", "thinking": [{"type": "text", "text": "ponder"}]},
+                                {"type": "text", "text": "你好"}
+                            ],
+                            "audio": {"id": "aud_1", "data": "AA", "transcript": "你"},
+                            "tool_calls": [{
+                                "id": "",
+                                "type": "function",
+                                "function": {"name": "search", "arguments": ""},
+                                "extra_content": {"google": {"thought_signature": "sig-stream"}}
+                            }]
+                        },
+                        "finish_reason": ""
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert!(first.iter().any(|event| matches!(
+            event,
+            LanguageStreamEvent::ReasoningDelta { delta, .. } if delta == "ponder"
+        )));
+        assert!(first.iter().any(|event| matches!(
+            event,
+            LanguageStreamEvent::TextDelta { delta, .. } if delta == "你好"
+        )));
+
+        decoder
+            .decode(
+                &serde_json::json!({
+                    "choices": [{
+                        "index": 0,
+                        "logprobs": {"content": [{"token": "好", "logprob": -0.1}]},
+                        "delta": {
+                            "audio": {"data": "BB", "transcript": "好"},
+                            "tool_calls": [{
+                                "function": {"arguments": ""}
+                            }]
+                        },
+                        "finish_reason": "tool_calls"
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+
+        let terminal = decoder.decode("[DONE]").unwrap();
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+            terminal.last()
+        else {
+            panic!("expected completed terminal")
+        };
+        assert!(response.content().iter().any(|part| matches!(
+            part,
+            ContentPart::ToolCall(call)
+                if call.id() == "call_0"
+                    && call.name() == "search"
+                    && call.arguments() == &serde_json::json!({})
+        )));
+        assert!(response.content().iter().any(|part| matches!(
+            part,
+            ContentPart::ProviderOpaque(item)
+                if item.kind() == crate::chat_completions::TOOL_CALL_EXTRA_CONTENT_OPAQUE_KIND
+                    && item.data()["google"]["thought_signature"] == "sig-stream"
+        )));
+        assert_eq!(
+            response.provider_metadata()["openai"]["logprobs"]["content"]
+                .as_array()
+                .unwrap()
+                .len(),
+            2
+        );
+        assert_eq!(
+            response.provider_metadata()["openai"]["audio"]["data"],
+            "AABB"
+        );
+        assert_eq!(
+            response.provider_metadata()["openai"]["audio"]["transcript"],
+            "你好"
+        );
+    }
+
+    #[test]
+    fn reasoning_details_preserves_repeated_tokens_bare_encrypted_blocks_and_split_usage() {
+        let scope = ProviderScope::new(ProviderId::new("openrouter").unwrap())
+            .with_platform(PlatformId::new("public-api").unwrap())
+            .with_protocol(ProtocolId::new("openai").unwrap())
+            .with_api_mode(ApiModeId::new("chat-completions").unwrap())
+            .with_replay_domain(ReplayDomain::custom(
+                ReplayDomainId::new("openrouter-stream-test").unwrap(),
+            ));
+        let dialect = ChatCompletionsDialect::openai_compatible()
+            .with_replayable_reasoning_details_field(
+                WireFieldName::new("reasoning_details").unwrap(),
+            )
+            .unwrap()
+            .with_reasoning_token_accounting(
+                super::super::dialect::ReasoningTokenAccounting::ExcludedFromCompletion,
+            );
+        let mut decoder =
+            ChatCompletionsStreamDecoder::new(scope, ModelId::new("test-model").unwrap(), dialect);
+
+        for chunk in [
+            serde_json::json!({
+                "id": "chat-or-1",
+                "model": "test-model",
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "reasoning_details": [
+                            {"type": "reasoning.text", "index": 0, "text": "a"},
+                            {"type": "reasoning.encrypted", "data": "enc1"}
+                        ]
+                    },
+                    "finish_reason": null
+                }],
+                "usage": {"prompt_tokens": 10, "completion_tokens": 20, "total_tokens": 30}
+            }),
+            serde_json::json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "reasoning_details": [
+                            {"type": "reasoning.text", "index": 0, "id": "r0", "text": "a"},
+                            {"type": "reasoning.encrypted", "data": "enc2"}
+                        ]
+                    },
+                    "finish_reason": null
+                }]
+            }),
+            serde_json::json!({
+                "choices": [{
+                    "index": 0,
+                    "delta": {
+                        "reasoning_details": [
+                            {"type": "reasoning.text", "index": 0, "id": "r0", "text": "ab"}
+                        ],
+                        "content": "ok"
+                    },
+                    "finish_reason": "stop"
+                }],
+                "usage": {"completion_tokens_details": {"reasoning_tokens": 5}}
+            }),
+        ] {
+            decoder.decode(&chunk.to_string()).unwrap();
+        }
+
+        let terminal = decoder.decode("[DONE]").unwrap();
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+            terminal.last()
+        else {
+            panic!("expected completed terminal")
+        };
+        let details = response
+            .content()
+            .iter()
+            .find_map(|part| match part {
+                ContentPart::ProviderOpaque(item)
+                    if item.kind() == crate::chat_completions::REASONING_DETAILS_OPAQUE_KIND =>
+                {
+                    Some(item.data().as_array().unwrap())
+                }
+                _ => None,
+            })
+            .expect("reasoning_details");
+        assert_eq!(details.len(), 3);
+        assert_eq!(details[0]["id"], "r0");
+        assert_eq!(details[0]["text"], "aaab");
+        assert_eq!(details[1]["data"], "enc1");
+        assert_eq!(details[2]["data"], "enc2");
+        // Split completion_tokens (20) + reasoning_tokens (5) reconciled under ExcludedFromCompletion.
+        assert_eq!(response.usage().output_tokens, UsageValue::Known(25));
+        assert_eq!(response.usage().total_tokens, UsageValue::Known(35));
+        assert_eq!(response.usage().reasoning_tokens, UsageValue::Known(5));
     }
 }

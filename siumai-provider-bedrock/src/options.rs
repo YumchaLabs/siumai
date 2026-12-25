@@ -24,6 +24,9 @@ pub struct BedrockConverseOptions {
     pub service_tier: Option<BedrockServiceTier>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<BedrockReasoningConfig>,
+    /// Display mode for Claude thinking output (`omitted` or `summarized`).
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub thinking_display: Option<BedrockThinkingDisplay>,
     /// Claude beta opt-ins sent as `additionalModelRequestFields.anthropic_beta`.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub anthropic_beta: Vec<String>,
@@ -55,6 +58,19 @@ impl BedrockConverseOptions {
             BedrockReasoningConfig::Adaptive,
             BedrockReasoningConfig::Effort,
         ));
+        self
+    }
+
+    /// Enable Claude `between_tools` thinking mode (disables upfront thinking while preserving
+    /// thinking between tool calls).
+    pub fn with_between_tools_thinking(mut self) -> Self {
+        self.reasoning = Some(BedrockReasoningConfig::BetweenTools);
+        self
+    }
+
+    /// Set the Claude `thinking.display` policy (`omitted` or `summarized`).
+    pub fn with_thinking_display(mut self, display: BedrockThinkingDisplay) -> Self {
+        self.thinking_display = Some(display);
         self
     }
 }
@@ -99,6 +115,22 @@ impl TypedProviderOptions for BedrockConverseOptions {
         }
         if self.reasoning.is_some_and(|reasoning| matches!(reasoning, BedrockReasoningConfig::BudgetTokens(tokens) if !(1024..=i32::MAX as u64).contains(&tokens))) {
             return Err(rejected("reasoning", "Claude thinking budget must be at least 1024 tokens and fit a signed 32-bit integer"));
+        }
+        if self.thinking_display.is_some()
+            && matches!(
+                self.reasoning,
+                Some(
+                    BedrockReasoningConfig::Disabled
+                        | BedrockReasoningConfig::BetweenTools
+                        | BedrockReasoningConfig::NovaDisabled
+                        | BedrockReasoningConfig::NovaEffort(_)
+                )
+            )
+        {
+            return Err(rejected(
+                "thinking_display",
+                "Claude thinking display requires enabled or adaptive thinking",
+            ));
         }
         if self.nova_top_k.is_some_and(|top_k| top_k > 128) {
             return Err(rejected(
@@ -267,10 +299,35 @@ pub enum BedrockReasoningConfig {
     Adaptive,
     /// Enable Claude adaptive thinking and set `output_config.effort`.
     Effort(BedrockReasoningEffort),
+    /// Disable upfront Claude thinking while preserving thinking between tool calls.
+    BetweenTools,
     /// Disable Amazon Nova extended thinking.
     NovaDisabled,
     /// Set Amazon Nova 2 extended-thinking effort (low, medium, or high).
     NovaEffort(BedrockReasoningEffort),
+}
+
+/// Display mode for Claude thinking blocks (`additionalModelRequestFields.thinking.display`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "lowercase")]
+#[non_exhaustive]
+pub enum BedrockThinkingDisplay {
+    /// Return summarized thinking text in the response.
+    Summarized,
+    /// Omit visible thinking text while retaining replayable reasoning signatures.
+    Omitted,
+}
+
+/// Explicit foundation model family hint for Bedrock Converse handles whose model
+/// identifier does not reveal its target family (such as an Application Inference Profile ARN).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Hash, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum BedrockModelFamily {
+    /// Anthropic Claude models on Bedrock.
+    Anthropic,
+    /// Amazon Nova models on Bedrock.
+    AmazonNova,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]

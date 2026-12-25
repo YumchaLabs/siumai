@@ -979,3 +979,116 @@ async fn unknown_models_remain_open_and_preserve_explicit_controls() {
     let body: Value = serde_json::from_slice(&requests[0].body).expect("request body");
     assert_eq!(body["thinking"], json!({"type": "adaptive"}));
 }
+
+#[tokio::test]
+async fn streaming_reasoning_details_accumulates_multiple_blocks_and_replays() {
+    use futures_util::StreamExt;
+    use siumai_core::{LanguageStreamEvent, StreamTerminal};
+
+    let server = MockServer::start().await;
+    let sse = concat!(
+        "data: {\"id\":\"mm-stream-1\",\"model\":\"MiniMax-M3\",\"choices\":[{\"index\":0,\"delta\":{\"role\":\"assistant\",\"reasoning_details\":[{\"id\":\"r0\",\"type\":\"reasoning.text\",\"text\":\"step \",\"index\":0}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"mm-stream-1\",\"model\":\"MiniMax-M3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"id\":\"r0\",\"type\":\"reasoning.text\",\"text\":\"one\",\"index\":0}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"mm-stream-1\",\"model\":\"MiniMax-M3\",\"choices\":[{\"index\":0,\"delta\":{\"reasoning_details\":[{\"id\":\"r1\",\"type\":\"reasoning.encrypted\",\"data\":\"enc-blob\",\"index\":1}]},\"finish_reason\":null}]}\n\n",
+        "data: {\"id\":\"mm-stream-1\",\"model\":\"MiniMax-M3\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"done\"},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":4,\"completion_tokens\":5,\"total_tokens\":9}}\n\n",
+        "data: [DONE]\n\n"
+    );
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"stream": true}),
+        ))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "text/event-stream")
+                .set_body_raw(sse, "text/event-stream"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(path("/v1/chat/completions"))
+        .and(wiremock::matchers::body_partial_json(
+            json!({"stream": false}),
+        ))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "mm-turn-2",
+            "model": "MiniMax-M3",
+            "choices": [{
+                "index": 0,
+                "message": {"role": "assistant", "content": "continued"},
+                "finish_reason": "stop"
+            }],
+            "usage": {"prompt_tokens": 10, "completion_tokens": 2, "total_tokens": 12}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let model = provider(&server, MinimaxCredential::unauthenticated())
+        .chat_completions(MINIMAX_M3)
+        .expect("chat model");
+    let events = model
+        .stream(text_request("solve"), CallOptions::default())
+        .await
+        .expect("stream")
+        .collect::<Vec<_>>()
+        .await;
+    let response = events
+        .iter()
+        .find_map(|event| match event {
+            LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }) => {
+                Some(response.as_ref())
+            }
+            _ => None,
+        })
+        .expect("completed terminal");
+    let details = response
+        .content()
+        .iter()
+        .find_map(|part| match part {
+            ContentPart::ProviderOpaque(item)
+                if item.kind()
+                    == siumai_protocol_openai::chat_completions::REASONING_DETAILS_OPAQUE_KIND =>
+            {
+                Some(item.data())
+            }
+            _ => None,
+        })
+        .expect("accumulated reasoning_details opaque item");
+    let blocks = details
+        .as_array()
+        .expect("reasoning_details must be a JSON array");
+    assert_eq!(
+        blocks.len(),
+        2,
+        "both reasoning_details blocks must survive streaming"
+    );
+    assert_eq!(blocks[0]["text"], "step one");
+    assert_eq!(blocks[1]["data"], "enc-blob");
+
+    let assistant_history = response
+        .project_assistant_history()
+        .message()
+        .cloned()
+        .expect("assistant message");
+    let turn2 = LanguageRequest::new(vec![
+        Message::user("solve"),
+        assistant_history,
+        Message::user("next"),
+    ]);
+    let reply = model
+        .generate(turn2, CallOptions::default())
+        .await
+        .expect("turn 2");
+    assert_eq!(reply.output_text().as_deref(), Some("continued"));
+
+    let requests = server.received_requests().await.expect("requests");
+    let turn2_body: Value = serde_json::from_slice(&requests[1].body).expect("turn 2 body");
+    let replayed = turn2_body["messages"][1]["reasoning_details"]
+        .as_array()
+        .expect("replayed reasoning_details array");
+    assert_eq!(replayed.len(), 2);
+    assert_eq!(replayed[0]["text"], "step one");
+    assert_eq!(replayed[1]["data"], "enc-blob");
+}

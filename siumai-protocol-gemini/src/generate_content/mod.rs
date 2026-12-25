@@ -61,7 +61,7 @@ pub use language::{
     DecodedGenerateContent, GENERATE_CONTENT_PART_KIND, GenerateContentLanguageConfig,
     GenerateContentServiceTier, GenerateContentThinkingConfig, GenerateContentThinkingLevel,
     LEGACY_STABLE_V1_GENERATE_CONTENT_TARGET, LEGACY_STABLE_V1_STREAM_GENERATE_CONTENT_TARGET,
-    decode_language_response, encode_cached_content_context,
+    decode_language_response, decode_usage_metadata, encode_cached_content_context,
     encode_cached_content_context_with_limit, encode_language_request,
 };
 pub use sse::{GenerateContentSseEncoder, encode_generate_content_response};

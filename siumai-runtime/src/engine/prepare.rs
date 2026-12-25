@@ -5,11 +5,13 @@ use std::sync::Arc;
 use std::time::Instant;
 
 use futures::future::BoxFuture;
+use serde_json::Value;
 use siumai_core::fallback::failover_interrupted;
 use siumai_core::{
     CallOptions, Error, ErrorKind, FallbackEvent, FallbackPlan, LanguageModel, LanguageRequest,
     Message, PartialLanguageOutput, ProviderOptionPatch, RouteId, ToolChoice,
 };
+use tracing::Instrument;
 
 use crate::call::{validate_request, validate_tool_suppression};
 use crate::history::project_history_from;
@@ -49,15 +51,16 @@ impl From<Halt> for CandidateHalt {
     }
 }
 
-fn first_leaf_candidate(mut model: &dyn LanguageModel) -> &dyn LanguageModel {
+fn first_leaf_candidate(mut model: Arc<dyn LanguageModel>) -> Arc<dyn LanguageModel> {
     for _ in 0..MAX_FALLBACK_DEPTH {
-        let Some(plan) = model
+        let next = model
             .fallback_plan()
             .filter(|plan| !plan.candidates().is_empty())
-        else {
+            .map(|plan| Arc::clone(&plan.candidates()[0]));
+        let Some(next) = next else {
             break;
         };
-        model = plan.candidates()[0].as_ref();
+        model = next;
     }
     model
 }
@@ -67,13 +70,16 @@ struct PreparedStep {
     request: LanguageRequest,
     tools: ToolSet,
     instructions: Vec<Message>,
+    primary: Arc<dyn LanguageModel>,
     step_options: StepOptions,
     provider_options: Vec<ProviderOptionPatch>,
+    raw_provider_options: Vec<Value>,
     inherited_options: Option<CallOptions>,
     suppressed: bool,
     is_repair: bool,
     replaced_messages: bool,
     deadline: Instant,
+    step_span: tracing::Span,
 }
 
 impl<T> RunEngine<T> {
@@ -94,8 +100,16 @@ impl<T> RunEngine<T> {
         let plan = model
             .fallback_plan()
             .filter(|plan| !plan.candidates().is_empty());
-        let primary = first_leaf_candidate(model.as_ref());
-        let step = self.prepare_step(index, overrides, primary)?;
+        let primary = first_leaf_candidate(Arc::clone(&model));
+        let step_span = tracing::info_span!(
+            "siumai.agent.step",
+            step = index,
+            is_repair = self.repair.is_some(),
+            provider = %primary.provider_id(),
+            model = %primary.model_id(),
+            status = tracing::field::Empty,
+        );
+        let step = self.prepare_step(index, overrides, Arc::clone(&primary), step_span.clone())?;
         let options = step.inherited_options.as_ref().unwrap_or(&self.options);
         if plan.is_some() && (step.is_repair || options.tools_disabled()) {
             validate_fallback_tool_suppression(model.as_ref(), 0, &mut HashSet::new())?;
@@ -126,14 +140,31 @@ impl<T> RunEngine<T> {
             })
             .await;
 
-        let mut flight = if let Some(plan) = plan {
-            self.try_candidates(&step, plan, 0, false, false).await
-        } else {
-            self.ensure_allowed_route(model.route_id())
-                .map_err(Halt::from)?;
-            self.attempt_candidate(&step, &model, 0, None, false).await
+        let flight_result = async {
+            if let Some(plan) = plan {
+                self.try_candidates(&step, plan, 0, false, false).await
+            } else {
+                self.ensure_allowed_route(model.route_id())
+                    .map_err(Halt::from)?;
+                self.attempt_candidate(&step, &model, 0, None, false).await
+            }
+            .map_err(Halt::from)
         }
-        .map_err(Halt::from)?;
+        .instrument(step_span.clone())
+        .await;
+        let mut flight = match flight_result {
+            Ok(flight) => flight,
+            Err(halt) => {
+                step_span.record(
+                    "status",
+                    match &halt {
+                        Halt::Stop(_) => "stopped",
+                        Halt::Failed(_) => "failed",
+                    },
+                );
+                return Err(halt);
+            }
+        };
         if let Some(mut transition) = flight.pending_transition.take() {
             transition.outcome = ModelTransitionOutcome::Applied;
             self.record_transition(transition).await;
@@ -187,7 +218,8 @@ impl<T> RunEngine<T> {
         &self,
         index: u32,
         overrides: PrepareStepResult,
-        primary: &dyn LanguageModel,
+        primary: Arc<dyn LanguageModel>,
+        step_span: tracing::Span,
     ) -> Result<PreparedStep, Error> {
         let is_repair = self.repair.is_some();
         let instructions = overrides
@@ -230,15 +262,17 @@ impl<T> RunEngine<T> {
             .as_ref()
             .filter(|_| overrides.model.is_none() && overrides.provider_options.is_none())
             .map(|repair| repair.defaults.options.clone());
-        let provider_options =
+        let (provider_options, raw_provider_options) =
             if inherited_options.is_some() || overrides.provider_options.is_some() {
-                Vec::new()
+                (Vec::new(), Vec::new())
             } else {
-                self.config
+                let typed = self
+                    .config
                     .provider_options
                     .iter()
-                    .map(|option| option.patch(primary))
-                    .collect::<Result<_, _>>()?
+                    .map(|option| option.patch(primary.as_ref()))
+                    .collect::<Result<_, _>>()?;
+                (typed, self.config.raw_provider_options.clone())
             };
         let step_options = overrides
             .provider_options
@@ -250,13 +284,16 @@ impl<T> RunEngine<T> {
             request,
             tools,
             instructions,
+            primary,
             step_options,
             provider_options,
+            raw_provider_options,
             inherited_options,
             suppressed,
             is_repair,
             replaced_messages,
             deadline,
+            step_span,
         })
     }
 
@@ -416,6 +453,7 @@ impl<T> RunEngine<T> {
             is_repair: step.is_repair,
             replaced_messages: step.replaced_messages,
             repair_defaults,
+            step_span: step.step_span.clone(),
         })
     }
 
@@ -469,10 +507,17 @@ impl<T> RunEngine<T> {
         let options = if let Some(options) = &step.inherited_options {
             options.clone()
         } else {
-            step.step_options
+            let mut options = step
+                .step_options
                 .apply(candidate, self.options.clone())?
                 .prepend_provider_options(step.provider_options.iter().cloned())
-                .map_err(invalid_provider_option)?
+                .map_err(invalid_provider_option)?;
+            for raw in &step.raw_provider_options {
+                options = options
+                    .with_raw_provider_options_for(step.primary.as_ref(), raw.clone())
+                    .map_err(invalid_provider_option)?;
+            }
+            options
         };
         let tools_disabled = step.is_repair || options.tools_disabled();
         let options = options.with_tools_disabled(tools_disabled);

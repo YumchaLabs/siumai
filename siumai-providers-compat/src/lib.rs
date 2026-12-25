@@ -1,8 +1,32 @@
-//! Feature-gated compatible execution engines, provider presets, and focused vendor APIs.
+//! Compatible execution engines, 13 provider presets, and 7 focused vendor integrations for Siumai.
 //!
-//! Enable a vendor feature to use its provider directly. For an independently configured
-//! endpoint, enable `openai-compatible` or `anthropic-compatible` and use the corresponding
-//! engine. Provider construction and model acquisition are synchronous and network-free.
+//! `siumai-providers-compat` packages reusable OpenAI- and Anthropic-compatible engines alongside
+//! evidence-backed vendor presets and multi-mode providers behind fine-grained Cargo feature flags.
+//! Provider construction and model handle creation are always synchronous and network-free.
+//!
+//! # Generic Compatibility Engines
+//!
+//! - `openai-compatible` — re-exports `OpenAiCompatibleProvider` and
+//!   `OpenAiCompatibleProviderBuilder` for custom hubs (gateways, proxies, self-hosted servers)
+//!   with explicit endpoint isolation (`.with_endpoint(...)`) and wire dialect selection
+//!   (`.with_chat_dialect(...)`).
+//! - `anthropic-compatible` — re-exports `AnthropicCompatibleProvider` and
+//!   `AnthropicCompatibleProviderBuilder` for Anthropic Messages-compatible endpoints.
+//!
+//! # 13 Preconfigured Presets (`presets` module)
+//!
+//! Enable individual features for verified OpenAI-compatible presets — each supporting
+//! `.with_endpoint(...)` and `.with_chat_dialect(...)` overrides where applicable:
+//! `ollama`, `openrouter`, `azure-openai`, `mistral`, `together`, `fireworks`, `perplexity`,
+//! `cerebras`, `deepinfra`, `siliconflow`, `nvidia`, `lmstudio`, and `vllm`.
+//!
+//! # 7 Focused Vendor Integrations
+//!
+//! Vendors with multi-protocol modes, typed options, or native media/video operations ship as
+//! dedicated feature-gated modules:
+//! `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, and `minimax`.
+//!
+//! Enable `all-compat` to activate both generic engines, all 13 presets, and all 7 focused vendors.
 #![deny(unsafe_code)]
 
 mod internal;
@@ -17,10 +41,11 @@ pub use internal::video::wait_for_video;
 
 #[cfg(feature = "openai-compatible")]
 pub use openai_compatible::{
-    BearerCredential, CredentialRequest, CredentialSourceError, DynamicCredentialSource,
-    OpenAiCompatibleApiMode, OpenAiCompatibleConfigError, OpenAiCompatibleCredential,
+    BearerCredential, ContentThinkingMode, CredentialRequest, CredentialSourceError,
+    DynamicCredentialSource, OpenAiCompatibleApiMode, OpenAiCompatibleConfigError,
+    OpenAiCompatibleCredential, OpenAiCompatibleEmbeddingModel, OpenAiCompatibleImageModel,
     OpenAiCompatibleLanguageModel, OpenAiCompatibleProfile, OpenAiCompatibleProvider,
-    OpenAiCompatibleProviderBuilder, ResponsesWireDialect, extension,
+    OpenAiCompatibleProviderBuilder, ReasoningTokenAccounting, ResponsesWireDialect, extension,
 };
 #[cfg(feature = "openai-compatible")]
 pub use siumai_compat_core::openai_compatible;
@@ -34,7 +59,7 @@ pub use anthropic_compatible::{
     ContainerSkill, ContainerSkillType, ContextManagement, ContextManagementEdit,
     ContextManagementTrigger, CredentialError, InferenceGeo, InferenceSpeed, McpAuthorizationToken,
     McpServer, MessagesAssignedServiceTier, MessagesCallOptions, MessagesContainer,
-    MessagesEncodingRuleError, MessagesEncodingRules, MessagesRequestPolicy,
+    MessagesDecodeMode, MessagesEncodingRuleError, MessagesEncodingRules, MessagesRequestPolicy,
     MessagesRequestProjection, MessagesRequestProjectionContext, MessagesRequestRequirements,
     MessagesServiceTierPreference, MessagesTokenCountOptions, MidConversationSystemEncoding,
     NativeMessagesRequestProjection, NoMessagesRequestPolicy, ProjectedMessagesRequest,

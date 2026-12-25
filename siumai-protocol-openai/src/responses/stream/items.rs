@@ -1,10 +1,12 @@
 use std::sync::Arc;
 
 use serde_json::Value;
-use siumai_core::{Error, LanguageStreamEvent};
+use siumai_core::{Error, ExecutionOwner, LanguageStreamEvent};
 
 use super::super::replay::{timing_fields, timing_item_fields};
-use super::super::response::protocol_error;
+use super::super::response::{
+    client_tool_search_arguments, is_client_tool_search_call, protocol_error,
+};
 use super::super::video::VideoItemWire;
 use super::super::wire::{
     AnnotationWire, MessageItemWire, OutputContentPart, OutputItem, ReasoningTextWire,
@@ -84,6 +86,16 @@ impl ResponsesStreamDecoder {
                     true,
                     &mut events,
                 )?;
+            }
+            OutputItem::ProviderTool(tool) if is_client_tool_search_call(&item) => {
+                if let Some(call_id) = tool.call_id() {
+                    self.started_tool_search_calls.insert(item_id.to_string());
+                    events.push(LanguageStreamEvent::ToolInputStart {
+                        id: call_id.to_string(),
+                        name: "tool_search".to_string(),
+                        owner: ExecutionOwner::Local,
+                    });
+                }
             }
             _ => {}
         }
@@ -169,7 +181,27 @@ impl ResponsesStreamDecoder {
                 self.sync_function_call(&item_id, call, &mut events)?;
             }
             OutputItem::CustomToolCall(call) => {
-                self.validate_custom_tool_call(&item_id, call)?;
+                self.validate_custom_tool_call(&item_id, call, &mut events)?;
+            }
+            OutputItem::ProviderTool(tool) if is_client_tool_search_call(&item) => {
+                if let Some(call_id) = tool.call_id() {
+                    if self.started_tool_search_calls.insert(item_id.clone()) {
+                        events.push(LanguageStreamEvent::ToolInputStart {
+                            id: call_id.to_string(),
+                            name: "tool_search".to_string(),
+                            owner: ExecutionOwner::Local,
+                        });
+                    }
+                    let arguments = client_tool_search_arguments(tool)?;
+                    if let Ok(serialized) = serde_json::to_string(&arguments)
+                        && !serialized.is_empty()
+                    {
+                        events.push(LanguageStreamEvent::ToolInputDelta {
+                            id: call_id.to_string(),
+                            delta: serialized,
+                        });
+                    }
+                }
             }
             OutputItem::Program(_) | OutputItem::ProgramOutput(_) => {}
             OutputItem::Video(_) | OutputItem::ProviderTool(_) | OutputItem::Unknown(_) => {}
@@ -314,6 +346,31 @@ pub(super) fn compare_terminal_item(
             }
         }
         (OutputItem::CustomToolCall(streamed), OutputItem::CustomToolCall(terminal)) => {
+            if streamed.call_id != terminal.call_id
+                || streamed.name != terminal.name
+                || streamed.input != terminal.input
+            {
+                return Err(protocol_error(
+                    "OpenAI terminal response changed completed streamed custom tool semantics",
+                ));
+            }
+            if streamed != terminal {
+                replay_status.record_provider_item_conflict();
+            }
+        }
+        (OutputItem::ProviderTool(streamed), OutputItem::ProviderTool(terminal))
+            if is_client_tool_search_provider_tool(streamed)
+                || is_client_tool_search_provider_tool(terminal) =>
+        {
+            if is_client_tool_search_provider_tool(streamed)
+                != is_client_tool_search_provider_tool(terminal)
+                || streamed.call_id() != terminal.call_id()
+                || streamed.raw.get("arguments") != terminal.raw.get("arguments")
+            {
+                return Err(protocol_error(
+                    "OpenAI terminal response changed completed streamed client tool_search_call semantics",
+                ));
+            }
             if streamed != terminal {
                 replay_status.record_provider_item_conflict();
             }
@@ -410,12 +467,12 @@ pub(super) fn compare_item_transition(
             }
         }
         (OutputItem::CustomToolCall(added), OutputItem::CustomToolCall(completed)) => {
-            if added.call_id != completed.call_id
-                || added.name != completed.name
-                || stable_optional_changed(
-                    added.namespace.as_deref(),
-                    completed.namespace.as_deref(),
-                )
+            if added.call_id != completed.call_id || added.name != completed.name {
+                return Err(protocol_error(
+                    "OpenAI completed custom tool call changed its executable identity",
+                ));
+            }
+            if stable_optional_changed(added.namespace.as_deref(), completed.namespace.as_deref())
                 || stable_optional_changed(added.caller.as_ref(), completed.caller.as_ref())
                 || (!added.input.is_empty() && !completed.input.starts_with(&added.input))
             {
@@ -444,6 +501,14 @@ pub(super) fn compare_item_transition(
             }
         }
         (OutputItem::ProviderTool(added), OutputItem::ProviderTool(completed)) => {
+            if (is_client_tool_search_provider_tool(added)
+                || is_client_tool_search_provider_tool(completed))
+                && stable_optional_changed(added.call_id(), completed.call_id())
+            {
+                return Err(protocol_error(
+                    "OpenAI completed client tool_search_call changed its executable identity",
+                ));
+            }
             if stable_optional_changed(added.call_id(), completed.call_id())
                 || stable_optional_changed(added.caller(), completed.caller())
             {
@@ -595,6 +660,11 @@ fn annotations_semantically_equal(
         native_conflict |= streamed != terminal;
     }
     (true, native_conflict)
+}
+
+fn is_client_tool_search_provider_tool(tool: &super::super::wire::ProviderToolItemWire) -> bool {
+    tool.kind() == "tool_search_call"
+        && tool.raw.get("execution").and_then(Value::as_str) == Some("client")
 }
 
 pub(super) fn is_portable_item(item: &OutputItem) -> bool {

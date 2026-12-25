@@ -1,23 +1,81 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
 use std::sync::Arc;
 
 use siumai_core::{
-    EmbeddingModel, ImageEditModel, ImageModel, LanguageModel, ModelId, ProviderRegistration,
-    RerankModel, RouteId, SpeechModel, TranscriptionModel, VideoModel,
+    EmbeddingModel, EmbeddingModelMiddleware, ImageEditModel, ImageModel, ImageModelMiddleware,
+    LanguageModel, LanguageModelMiddleware, Model, ModelDescriptor, ModelFactory, ModelFamily,
+    ModelId, ModelLookupError, ProviderId, ProviderRegistration, RerankModel, RouteId, SpeechModel,
+    StreamingSpeechModel, StreamingSpeechModelProvider, StreamingTranscriptionModel,
+    StreamingTranscriptionModelProvider, TranscriptionModel, VideoModel,
+    wrap_shared_embedding_model, wrap_shared_image_model, wrap_shared_language_model,
 };
 
 use crate::route::{
     RegistryModelContext, contextualize_lookup, with_embedding_route, with_image_edit_route,
     with_image_route, with_language_route, with_rerank_route, with_speech_route,
-    with_transcription_route, with_video_route,
+    with_streaming_speech_route, with_streaming_transcription_route, with_transcription_route,
+    with_video_route,
 };
 use crate::{RegistryBuildError, RegistryResolveError, TryIntoModelReference};
 
+struct StreamingBinding<T: ?Sized> {
+    provider_id: ProviderId,
+    factory: ModelFactory<T>,
+}
+
+impl<T: ?Sized> Clone for StreamingBinding<T> {
+    fn clone(&self) -> Self {
+        Self {
+            provider_id: self.provider_id.clone(),
+            factory: Arc::clone(&self.factory),
+        }
+    }
+}
+
+impl<T: ?Sized> fmt::Debug for StreamingBinding<T> {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("StreamingBinding")
+            .field("provider_id", &self.provider_id)
+            .finish_non_exhaustive()
+    }
+}
+
 /// Immutable route table shared by cheap [`Registry`] handles.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct RegistrySnapshot {
     routes: BTreeMap<RouteId, ProviderRegistration>,
+    streaming_speech: BTreeMap<RouteId, StreamingBinding<dyn StreamingSpeechModel>>,
+    streaming_transcription: BTreeMap<RouteId, StreamingBinding<dyn StreamingTranscriptionModel>>,
     aliases: BTreeMap<RouteId, RouteId>,
+    language_middlewares: Vec<Arc<dyn LanguageModelMiddleware>>,
+    embedding_middlewares: Vec<Arc<dyn EmbeddingModelMiddleware>>,
+    image_middlewares: Vec<Arc<dyn ImageModelMiddleware>>,
+}
+
+impl fmt::Debug for RegistrySnapshot {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RegistrySnapshot")
+            .field("routes", &self.routes)
+            .field("streaming_speech_routes", &self.streaming_speech.len())
+            .field(
+                "streaming_transcription_routes",
+                &self.streaming_transcription.len(),
+            )
+            .field("aliases", &self.aliases)
+            .field(
+                "language_middleware_count",
+                &self.language_middlewares.len(),
+            )
+            .field(
+                "embedding_middleware_count",
+                &self.embedding_middlewares.len(),
+            )
+            .field("image_middleware_count", &self.image_middlewares.len())
+            .finish()
+    }
 }
 
 impl RegistrySnapshot {
@@ -35,12 +93,59 @@ impl RegistrySnapshot {
             .and_then(|route| self.routes.get(route))
     }
 
+    /// Return whether a route or alias exposes a streaming speech provider binding.
+    pub fn has_streaming_speech(&self, route: &RouteId) -> bool {
+        self.canonical_route(route)
+            .is_some_and(|route| self.streaming_speech.contains_key(route))
+    }
+
+    /// Return whether a route or alias exposes a streaming transcription provider binding.
+    pub fn has_streaming_transcription(&self, route: &RouteId) -> bool {
+        self.canonical_route(route)
+            .is_some_and(|route| self.streaming_transcription.contains_key(route))
+    }
+
+    /// Return the number of default language middlewares layered by this snapshot.
+    pub fn language_middleware_count(&self) -> usize {
+        self.language_middlewares.len()
+    }
+
+    /// Return the number of default embedding middlewares layered by this snapshot.
+    pub fn embedding_middleware_count(&self) -> usize {
+        self.embedding_middlewares.len()
+    }
+
+    /// Return the number of default image middlewares layered by this snapshot.
+    pub fn image_middleware_count(&self) -> usize {
+        self.image_middlewares.len()
+    }
+
     fn canonical_route(&self, route: &RouteId) -> Option<&RouteId> {
         if let Some((route, _)) = self.routes.get_key_value(route) {
+            Some(route)
+        } else if let Some((route, _)) = self.streaming_speech.get_key_value(route) {
+            Some(route)
+        } else if let Some((route, _)) = self.streaming_transcription.get_key_value(route) {
             Some(route)
         } else {
             self.aliases.get(route)
         }
+    }
+
+    fn provider_id_for(&self, canonical_route: &RouteId) -> Option<&ProviderId> {
+        self.routes
+            .get(canonical_route)
+            .map(ProviderRegistration::provider_id)
+            .or_else(|| {
+                self.streaming_speech
+                    .get(canonical_route)
+                    .map(|binding| &binding.provider_id)
+            })
+            .or_else(|| {
+                self.streaming_transcription
+                    .get(canonical_route)
+                    .map(|binding| &binding.provider_id)
+            })
     }
 }
 
@@ -71,7 +176,12 @@ impl Registry {
     pub fn edit(&self) -> RegistryBuilder {
         RegistryBuilder {
             routes: self.snapshot.routes.clone(),
+            streaming_speech: self.snapshot.streaming_speech.clone(),
+            streaming_transcription: self.snapshot.streaming_transcription.clone(),
             aliases: self.snapshot.aliases.clone(),
+            language_middlewares: self.snapshot.language_middlewares.clone(),
+            embedding_middlewares: self.snapshot.embedding_middlewares.clone(),
+            image_middlewares: self.snapshot.image_middlewares.clone(),
         }
     }
 
@@ -79,7 +189,7 @@ impl Registry {
         &self,
         reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn LanguageModel>, RegistryResolveError> {
-        let (registration, model, context) = self.resolve(reference)?;
+        let (registration, model, context) = self.resolve(reference, ModelFamily::Language)?;
         let model =
             registration
                 .language_model(model)
@@ -87,6 +197,14 @@ impl Registry {
                     context: context.clone(),
                     source: Box::new(contextualize_lookup(error, context.route())),
                 })?;
+        let model = if self.snapshot.language_middlewares.is_empty() {
+            model
+        } else {
+            Arc::new(
+                wrap_shared_language_model(model)
+                    .layers(self.snapshot.language_middlewares.iter().cloned()),
+            )
+        };
         Ok(with_language_route(&context, model))
     }
 
@@ -94,7 +212,7 @@ impl Registry {
         &self,
         reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn EmbeddingModel>, RegistryResolveError> {
-        let (registration, model, context) = self.resolve(reference)?;
+        let (registration, model, context) = self.resolve(reference, ModelFamily::Embedding)?;
         let model =
             registration
                 .embedding_model(model)
@@ -102,6 +220,14 @@ impl Registry {
                     context: context.clone(),
                     source: Box::new(contextualize_lookup(error, context.route())),
                 })?;
+        let model = if self.snapshot.embedding_middlewares.is_empty() {
+            model
+        } else {
+            Arc::new(
+                wrap_shared_embedding_model(model)
+                    .layers(self.snapshot.embedding_middlewares.iter().cloned()),
+            )
+        };
         Ok(with_embedding_route(&context, model))
     }
 
@@ -109,7 +235,7 @@ impl Registry {
         &self,
         reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn RerankModel>, RegistryResolveError> {
-        let (registration, model, context) = self.resolve(reference)?;
+        let (registration, model, context) = self.resolve(reference, ModelFamily::Rerank)?;
         let model =
             registration
                 .rerank_model(model)
@@ -124,7 +250,7 @@ impl Registry {
         &self,
         reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn ImageModel>, RegistryResolveError> {
-        let (registration, model, context) = self.resolve(reference)?;
+        let (registration, model, context) = self.resolve(reference, ModelFamily::Image)?;
         let model =
             registration
                 .image_model(model)
@@ -132,6 +258,14 @@ impl Registry {
                     context: context.clone(),
                     source: Box::new(contextualize_lookup(error, context.route())),
                 })?;
+        let model = if self.snapshot.image_middlewares.is_empty() {
+            model
+        } else {
+            Arc::new(
+                wrap_shared_image_model(model)
+                    .layers(self.snapshot.image_middlewares.iter().cloned()),
+            )
+        };
         Ok(with_image_route(&context, model))
     }
 
@@ -139,7 +273,7 @@ impl Registry {
         &self,
         reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn ImageEditModel>, RegistryResolveError> {
-        let (registration, model, context) = self.resolve(reference)?;
+        let (registration, model, context) = self.resolve(reference, ModelFamily::ImageEdit)?;
         let model =
             registration
                 .image_edit_model(model)
@@ -154,7 +288,7 @@ impl Registry {
         &self,
         reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn SpeechModel>, RegistryResolveError> {
-        let (registration, model, context) = self.resolve(reference)?;
+        let (registration, model, context) = self.resolve(reference, ModelFamily::Speech)?;
         let model =
             registration
                 .speech_model(model)
@@ -165,11 +299,35 @@ impl Registry {
         Ok(with_speech_route(&context, model))
     }
 
+    pub fn streaming_speech_model(
+        &self,
+        reference: impl TryIntoModelReference,
+    ) -> Result<Arc<dyn StreamingSpeechModel>, RegistryResolveError> {
+        let (model_id, context) = self.resolve_context(reference)?;
+        let binding = self
+            .snapshot
+            .streaming_speech
+            .get(context.route())
+            .ok_or_else(|| self.unsupported_family(&context, ModelFamily::Speech))?;
+        let requested = model_id.clone();
+        let model = (binding.factory)(model_id).map_err(|error| RegistryResolveError::Model {
+            context: context.clone(),
+            source: Box::new(contextualize_lookup(error, context.route())),
+        })?;
+        let model =
+            validate_streaming_model(&binding.provider_id, requested, ModelFamily::Speech, model)
+                .map_err(|error| RegistryResolveError::Model {
+                context: context.clone(),
+                source: Box::new(error),
+            })?;
+        Ok(with_streaming_speech_route(&context, model))
+    }
+
     pub fn transcription_model(
         &self,
         reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn TranscriptionModel>, RegistryResolveError> {
-        let (registration, model, context) = self.resolve(reference)?;
+        let (registration, model, context) = self.resolve(reference, ModelFamily::Transcription)?;
         let model = registration.transcription_model(model).map_err(|error| {
             RegistryResolveError::Model {
                 context: context.clone(),
@@ -179,11 +337,39 @@ impl Registry {
         Ok(with_transcription_route(&context, model))
     }
 
+    pub fn streaming_transcription_model(
+        &self,
+        reference: impl TryIntoModelReference,
+    ) -> Result<Arc<dyn StreamingTranscriptionModel>, RegistryResolveError> {
+        let (model_id, context) = self.resolve_context(reference)?;
+        let binding = self
+            .snapshot
+            .streaming_transcription
+            .get(context.route())
+            .ok_or_else(|| self.unsupported_family(&context, ModelFamily::Transcription))?;
+        let requested = model_id.clone();
+        let model = (binding.factory)(model_id).map_err(|error| RegistryResolveError::Model {
+            context: context.clone(),
+            source: Box::new(contextualize_lookup(error, context.route())),
+        })?;
+        let model = validate_streaming_model(
+            &binding.provider_id,
+            requested,
+            ModelFamily::Transcription,
+            model,
+        )
+        .map_err(|error| RegistryResolveError::Model {
+            context: context.clone(),
+            source: Box::new(error),
+        })?;
+        Ok(with_streaming_transcription_route(&context, model))
+    }
+
     pub fn video_model(
         &self,
         reference: impl TryIntoModelReference,
     ) -> Result<Arc<dyn VideoModel>, RegistryResolveError> {
-        let (registration, model, context) = self.resolve(reference)?;
+        let (registration, model, context) = self.resolve(reference, ModelFamily::Video)?;
         let model =
             registration
                 .video_model(model)
@@ -194,10 +380,10 @@ impl Registry {
         Ok(with_video_route(&context, model))
     }
 
-    fn resolve(
+    fn resolve_context(
         &self,
         reference: impl TryIntoModelReference,
-    ) -> Result<(&ProviderRegistration, ModelId, RegistryModelContext), RegistryResolveError> {
+    ) -> Result<(ModelId, RegistryModelContext), RegistryResolveError> {
         let reference = reference.try_into_model_reference()?;
         let (route, model) = reference.into_parts();
         let canonical_route = self
@@ -207,24 +393,99 @@ impl Registry {
             .ok_or_else(|| RegistryResolveError::UnknownRoute {
                 route: route.clone(),
             })?;
+        Ok((model, RegistryModelContext::new(route, canonical_route)))
+    }
+
+    fn resolve(
+        &self,
+        reference: impl TryIntoModelReference,
+        family: ModelFamily,
+    ) -> Result<(&ProviderRegistration, ModelId, RegistryModelContext), RegistryResolveError> {
+        let (model, context) = self.resolve_context(reference)?;
         let registration = self
             .snapshot
             .routes
-            .get(&canonical_route)
-            .expect("canonical route must have a registration");
-        Ok((
-            registration,
-            model,
-            RegistryModelContext::new(route, canonical_route),
-        ))
+            .get(context.route())
+            .ok_or_else(|| self.unsupported_family(&context, family))?;
+        Ok((registration, model, context))
+    }
+
+    fn unsupported_family(
+        &self,
+        context: &RegistryModelContext,
+        family: ModelFamily,
+    ) -> RegistryResolveError {
+        let provider = self
+            .snapshot
+            .provider_id_for(context.route())
+            .cloned()
+            .expect("canonical route must have at least one provider binding");
+        RegistryResolveError::Model {
+            context: context.clone(),
+            source: Box::new(ModelLookupError::UnsupportedFamily { provider, family }),
+        }
     }
 }
 
+fn validate_streaming_model<T: Model + ?Sized>(
+    expected_provider: &ProviderId,
+    expected_model: ModelId,
+    expected_family: ModelFamily,
+    model: Arc<T>,
+) -> Result<Arc<T>, ModelLookupError> {
+    let descriptor = model.descriptor();
+    if descriptor.provider() == expected_provider
+        && descriptor.model() == &expected_model
+        && descriptor.family() == expected_family
+    {
+        return Ok(model);
+    }
+    let expected = ModelDescriptor::from_scope(
+        siumai_core::ProviderScope::new(expected_provider.clone()),
+        expected_model,
+        expected_family,
+        descriptor.instance_id().clone(),
+    );
+    Err(ModelLookupError::IdentityMismatch {
+        expected: Box::new(expected),
+        actual: Box::new(descriptor.clone()),
+    })
+}
+
 /// Mutable assembly for one immutable registry snapshot.
-#[derive(Debug, Clone, Default)]
+#[derive(Clone, Default)]
 pub struct RegistryBuilder {
     routes: BTreeMap<RouteId, ProviderRegistration>,
+    streaming_speech: BTreeMap<RouteId, StreamingBinding<dyn StreamingSpeechModel>>,
+    streaming_transcription: BTreeMap<RouteId, StreamingBinding<dyn StreamingTranscriptionModel>>,
     aliases: BTreeMap<RouteId, RouteId>,
+    language_middlewares: Vec<Arc<dyn LanguageModelMiddleware>>,
+    embedding_middlewares: Vec<Arc<dyn EmbeddingModelMiddleware>>,
+    image_middlewares: Vec<Arc<dyn ImageModelMiddleware>>,
+}
+
+impl fmt::Debug for RegistryBuilder {
+    fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
+        formatter
+            .debug_struct("RegistryBuilder")
+            .field("routes", &self.routes)
+            .field("streaming_speech_routes", &self.streaming_speech.len())
+            .field(
+                "streaming_transcription_routes",
+                &self.streaming_transcription.len(),
+            )
+            .field("aliases", &self.aliases)
+            .field(
+                "language_middleware_count",
+                &self.language_middlewares.len(),
+            )
+            .field(
+                "embedding_middleware_count",
+                &self.embedding_middlewares.len(),
+            )
+            .field("image_middleware_count", &self.image_middlewares.len())
+            .finish()
+    }
 }
 
 impl RegistryBuilder {
@@ -254,6 +515,148 @@ impl RegistryBuilder {
         registration: ProviderRegistration,
     ) -> Result<&mut Self, RegistryBuildError> {
         self.register(RouteId::new(route)?, registration)
+    }
+
+    /// Register a streaming text-to-speech provider on a route.
+    ///
+    /// May share a canonical route ID with an existing [`ProviderRegistration`] for the
+    /// same provider, or stand alone as a streaming-only audio route.
+    pub fn register_streaming_speech<P>(
+        &mut self,
+        route: RouteId,
+        provider: Arc<P>,
+    ) -> Result<&mut Self, RegistryBuildError>
+    where
+        P: StreamingSpeechModelProvider + 'static,
+    {
+        if self.aliases.contains_key(&route) {
+            return Err(RegistryBuildError::RouteAliasConflict { route });
+        }
+        if self.streaming_speech.contains_key(&route) {
+            return Err(RegistryBuildError::DuplicateRoute { route });
+        }
+        let provider_id = provider.provider_id().clone();
+        if self
+            .routes
+            .get(&route)
+            .is_some_and(|reg| reg.provider_id() != &provider_id)
+            || self
+                .streaming_transcription
+                .get(&route)
+                .is_some_and(|binding| binding.provider_id != provider_id)
+        {
+            return Err(RegistryBuildError::DuplicateRoute { route });
+        }
+        let factory: ModelFactory<dyn StreamingSpeechModel> = Arc::new(move |model_id| {
+            let model = provider.streaming_speech_model(model_id)?;
+            Ok(Arc::new(model) as Arc<dyn StreamingSpeechModel>)
+        });
+        self.streaming_speech.insert(
+            route,
+            StreamingBinding {
+                provider_id,
+                factory,
+            },
+        );
+        Ok(self)
+    }
+
+    /// Parse a route ID and register a [`StreamingSpeechModelProvider`].
+    pub fn register_streaming_speech_named<P>(
+        &mut self,
+        route: impl AsRef<str>,
+        provider: Arc<P>,
+    ) -> Result<&mut Self, RegistryBuildError>
+    where
+        P: StreamingSpeechModelProvider + 'static,
+    {
+        self.register_streaming_speech(RouteId::new(route)?, provider)
+    }
+
+    /// Register a streaming speech-to-text transcription provider on a route.
+    ///
+    /// May share a canonical route ID with an existing [`ProviderRegistration`] for the
+    /// same provider, or stand alone as a streaming-only audio route.
+    pub fn register_streaming_transcription<P>(
+        &mut self,
+        route: RouteId,
+        provider: Arc<P>,
+    ) -> Result<&mut Self, RegistryBuildError>
+    where
+        P: StreamingTranscriptionModelProvider + 'static,
+    {
+        if self.aliases.contains_key(&route) {
+            return Err(RegistryBuildError::RouteAliasConflict { route });
+        }
+        if self.streaming_transcription.contains_key(&route) {
+            return Err(RegistryBuildError::DuplicateRoute { route });
+        }
+        let provider_id = provider.provider_id().clone();
+        if self
+            .routes
+            .get(&route)
+            .is_some_and(|reg| reg.provider_id() != &provider_id)
+            || self
+                .streaming_speech
+                .get(&route)
+                .is_some_and(|binding| binding.provider_id != provider_id)
+        {
+            return Err(RegistryBuildError::DuplicateRoute { route });
+        }
+        let factory: ModelFactory<dyn StreamingTranscriptionModel> = Arc::new(move |model_id| {
+            let model = provider.streaming_transcription_model(model_id)?;
+            Ok(Arc::new(model) as Arc<dyn StreamingTranscriptionModel>)
+        });
+        self.streaming_transcription.insert(
+            route,
+            StreamingBinding {
+                provider_id,
+                factory,
+            },
+        );
+        Ok(self)
+    }
+
+    /// Parse a route ID and register a [`StreamingTranscriptionModelProvider`].
+    pub fn register_streaming_transcription_named<P>(
+        &mut self,
+        route: impl AsRef<str>,
+        provider: Arc<P>,
+    ) -> Result<&mut Self, RegistryBuildError>
+    where
+        P: StreamingTranscriptionModelProvider + 'static,
+    {
+        self.register_streaming_transcription(RouteId::new(route)?, provider)
+    }
+
+    /// Append a default [`LanguageModelMiddleware`] applied to every language model
+    /// resolved from the built [`Registry`]. Layers run outer-to-inner in registration order.
+    pub fn with_language_middleware(
+        &mut self,
+        middleware: Arc<dyn LanguageModelMiddleware>,
+    ) -> &mut Self {
+        self.language_middlewares.push(middleware);
+        self
+    }
+
+    /// Append a default [`EmbeddingModelMiddleware`] applied to every embedding model
+    /// resolved from the built [`Registry`]. Layers run outer-to-inner in registration order.
+    pub fn with_embedding_middleware(
+        &mut self,
+        middleware: Arc<dyn EmbeddingModelMiddleware>,
+    ) -> &mut Self {
+        self.embedding_middlewares.push(middleware);
+        self
+    }
+
+    /// Append a default [`ImageModelMiddleware`] applied to every image model
+    /// resolved from the built [`Registry`]. Layers run outer-to-inner in registration order.
+    pub fn with_image_middleware(
+        &mut self,
+        middleware: Arc<dyn ImageModelMiddleware>,
+    ) -> &mut Self {
+        self.image_middlewares.push(middleware);
+        self
     }
 
     /// Replace an existing route without mutating any previously built snapshot.
@@ -286,7 +689,7 @@ impl RegistryBuilder {
         alias: RouteId,
         target: RouteId,
     ) -> Result<&mut Self, RegistryBuildError> {
-        if self.routes.contains_key(&alias) {
+        if self.has_route(&alias) {
             return Err(RegistryBuildError::RouteAliasConflict { route: alias });
         }
         if self.aliases.contains_key(&alias) {
@@ -305,17 +708,34 @@ impl RegistryBuilder {
         self.alias(RouteId::new(alias)?, RouteId::new(target)?)
     }
 
+    fn has_route(&self, route: &RouteId) -> bool {
+        self.routes.contains_key(route)
+            || self.streaming_speech.contains_key(route)
+            || self.streaming_transcription.contains_key(route)
+    }
+
     pub fn build(self) -> Result<Registry, RegistryBuildError> {
-        let aliases = flatten_aliases(&self.routes, &self.aliases)?;
+        let known_routes: BTreeSet<&RouteId> = self
+            .routes
+            .keys()
+            .chain(self.streaming_speech.keys())
+            .chain(self.streaming_transcription.keys())
+            .collect();
+        let aliases = flatten_aliases(&known_routes, &self.aliases)?;
         Ok(Registry::from_snapshot(Arc::new(RegistrySnapshot {
             routes: self.routes,
+            streaming_speech: self.streaming_speech,
+            streaming_transcription: self.streaming_transcription,
             aliases,
+            language_middlewares: self.language_middlewares,
+            embedding_middlewares: self.embedding_middlewares,
+            image_middlewares: self.image_middlewares,
         })))
     }
 }
 
 fn flatten_aliases(
-    routes: &BTreeMap<RouteId, ProviderRegistration>,
+    routes: &BTreeSet<&RouteId>,
     aliases: &BTreeMap<RouteId, RouteId>,
 ) -> Result<BTreeMap<RouteId, RouteId>, RegistryBuildError> {
     aliases
@@ -330,7 +750,7 @@ fn flatten_aliases(
                     });
                 }
                 let Some(target) = aliases.get(current) else {
-                    if routes.contains_key(current) {
+                    if routes.contains(current) {
                         return Ok((alias.clone(), current.clone()));
                     }
                     return Err(RegistryBuildError::UnknownAliasTarget {
@@ -1393,5 +1813,389 @@ mod tests {
         assert_eq!(plan.candidates().len(), 2);
         assert_eq!(plan.candidates()[0].route_id(), Some(&route("primary")));
         assert_eq!(plan.candidates()[1].route_id(), Some(&route("secondary")));
+    }
+
+    #[tokio::test]
+    async fn registry_default_middlewares_wrap_language_embedding_and_image_routes_in_order() {
+        use std::collections::BTreeMap;
+
+        use siumai_core::{
+            EmbeddingModelMiddleware, ImageModelMiddleware, LanguageModelMiddleware, NextEmbed,
+            NextGenerateImage, ResponseMetadata,
+        };
+
+        struct RecordingLanguageMiddleware {
+            label: &'static str,
+            log: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl LanguageModelMiddleware for RecordingLanguageMiddleware {
+            fn transform_request(
+                &self,
+                request: LanguageRequest,
+                options: CallOptions,
+                model: &ModelDescriptor,
+            ) -> Result<(LanguageRequest, CallOptions), Error> {
+                self.log
+                    .lock()
+                    .unwrap()
+                    .push(format!("{}:{}", self.label, model.model().as_str()));
+                Ok((request, options))
+            }
+        }
+
+        struct RecordingEmbeddingMiddleware {
+            log: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl EmbeddingModelMiddleware for RecordingEmbeddingMiddleware {
+            async fn wrap_embed<'a>(
+                &'a self,
+                request: EmbeddingRequest,
+                options: CallOptions,
+                next: NextEmbed<'a>,
+            ) -> Result<EmbeddingResponse, Error> {
+                self.log.lock().unwrap().push("embed".to_owned());
+                next.run(request, options).await
+            }
+        }
+
+        struct RecordingImageMiddleware {
+            log: Arc<Mutex<Vec<String>>>,
+        }
+
+        #[async_trait]
+        impl ImageModelMiddleware for RecordingImageMiddleware {
+            async fn wrap_generate_image<'a>(
+                &'a self,
+                request: ImageRequest,
+                options: CallOptions,
+                next: NextGenerateImage<'a>,
+            ) -> Result<ImageResponse, Error> {
+                self.log.lock().unwrap().push("image".to_owned());
+                next.run(request, options).await
+            }
+        }
+
+        #[derive(Debug)]
+        struct WorkingEmbeddingModel(ModelDescriptor);
+        impl Model for WorkingEmbeddingModel {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.0
+            }
+        }
+        #[async_trait]
+        impl EmbeddingModel for WorkingEmbeddingModel {
+            fn limits(&self) -> EmbeddingLimits {
+                EmbeddingLimits::default()
+            }
+            async fn embed(
+                &self,
+                _request: EmbeddingRequest,
+                _options: CallOptions,
+            ) -> Result<EmbeddingResponse, Error> {
+                Ok(EmbeddingResponse {
+                    embeddings: vec![vec![1.0_f32]],
+                    metadata: ResponseMetadata::default(),
+                    usage: Usage::default(),
+                    warnings: Vec::new(),
+                    provider: BTreeMap::new(),
+                })
+            }
+        }
+
+        #[derive(Debug)]
+        struct WorkingImageModel(ModelDescriptor);
+        impl Model for WorkingImageModel {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.0
+            }
+        }
+        #[async_trait]
+        impl ImageModel for WorkingImageModel {
+            async fn generate_image(
+                &self,
+                _request: ImageRequest,
+                _options: CallOptions,
+            ) -> Result<ImageResponse, Error> {
+                Ok(ImageResponse {
+                    images: Vec::new(),
+                    metadata: ResponseMetadata::default(),
+                    usage: Usage::default(),
+                    warnings: Vec::new(),
+                    provider: BTreeMap::new(),
+                })
+            }
+        }
+
+        let log = Arc::new(Mutex::new(Vec::new()));
+        let provider = ProviderId::new("acme").unwrap();
+        let scope = ProviderScope::new(provider.clone());
+        let reg = ProviderRegistration::from_language(
+            scope.clone(),
+            Arc::new({
+                let provider = provider.clone();
+                move |model| {
+                    Ok(Arc::new(FakeLanguageModel {
+                        descriptor: ModelDescriptor::new(
+                            provider.clone(),
+                            model,
+                            ModelFamily::Language,
+                        ),
+                        runtime: Arc::new(1),
+                    }) as Arc<dyn LanguageModel>)
+                }
+            }),
+        )
+        .bind_embedding(
+            scope.clone(),
+            Arc::new({
+                let provider = provider.clone();
+                move |model| {
+                    Ok(Arc::new(WorkingEmbeddingModel(ModelDescriptor::new(
+                        provider.clone(),
+                        model,
+                        ModelFamily::Embedding,
+                    ))) as Arc<dyn EmbeddingModel>)
+                }
+            }),
+        )
+        .unwrap()
+        .bind_image(
+            scope,
+            Arc::new(move |model| {
+                Ok(Arc::new(WorkingImageModel(ModelDescriptor::new(
+                    provider.clone(),
+                    model,
+                    ModelFamily::Image,
+                ))) as Arc<dyn ImageModel>)
+            }),
+        )
+        .unwrap();
+
+        let mut builder = Registry::builder();
+        builder
+            .register_named("primary", reg)
+            .unwrap()
+            .alias_named("default", "primary")
+            .unwrap()
+            .with_language_middleware(Arc::new(RecordingLanguageMiddleware {
+                label: "outer",
+                log: Arc::clone(&log),
+            }))
+            .with_language_middleware(Arc::new(RecordingLanguageMiddleware {
+                label: "inner",
+                log: Arc::clone(&log),
+            }))
+            .with_embedding_middleware(Arc::new(RecordingEmbeddingMiddleware {
+                log: Arc::clone(&log),
+            }))
+            .with_image_middleware(Arc::new(RecordingImageMiddleware {
+                log: Arc::clone(&log),
+            }));
+        let registry = builder.build().unwrap();
+        assert_eq!(registry.snapshot().language_middleware_count(), 2);
+        assert_eq!(registry.snapshot().embedding_middleware_count(), 1);
+        assert_eq!(registry.snapshot().image_middleware_count(), 1);
+
+        // Aliases resolve to canonical route and invoke outer -> inner language middleware.
+        let lm = registry.language_model("default:chat-1").unwrap();
+        assert_eq!(lm.route_id(), Some(&route("primary")));
+        let _ = lm
+            .generate(
+                LanguageRequest::new(vec![Message::user("hi")]),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let em = registry.embedding_model("primary:emb-1").unwrap();
+        assert_eq!(em.route_id(), Some(&route("primary")));
+        let _ = em
+            .embed(
+                EmbeddingRequest::new(["hello"]).unwrap(),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        let im = registry.image_model("primary:img-1").unwrap();
+        assert_eq!(im.route_id(), Some(&route("primary")));
+        let _ = im
+            .generate_image(
+                ImageRequest::new("a sunset").unwrap(),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap();
+
+        assert_eq!(
+            *log.lock().unwrap(),
+            vec!["outer:chat-1", "inner:chat-1", "embed", "image"]
+        );
+
+        // `Registry::edit()` preserves configured default middlewares.
+        let edited = registry.edit().build().unwrap();
+        assert_eq!(edited.snapshot().language_middleware_count(), 2);
+        assert_eq!(edited.snapshot().embedding_middleware_count(), 1);
+        assert_eq!(edited.snapshot().image_middleware_count(), 1);
+    }
+
+    #[tokio::test]
+    async fn registry_supports_streaming_speech_and_transcription_providers_and_stamps_routes() {
+        use siumai_core::{
+            AudioChunkStream, Provider, SpeechStream, StreamingSpeechModel,
+            StreamingSpeechModelProvider, StreamingTranscriptionModel,
+            StreamingTranscriptionModelProvider, StreamingTranscriptionRequest,
+            TranscriptionStream,
+        };
+
+        #[derive(Debug)]
+        struct FakeStreamingSpeechModel(ModelDescriptor);
+        impl Model for FakeStreamingSpeechModel {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.0
+            }
+        }
+        #[async_trait]
+        impl StreamingSpeechModel for FakeStreamingSpeechModel {
+            async fn stream_speech(
+                &self,
+                _request: SpeechRequest,
+                _options: CallOptions,
+            ) -> Result<SpeechStream, Error> {
+                Err(Error::new(ErrorKind::Provider, "speech stream failed"))
+            }
+        }
+
+        struct FakeStreamingSpeechProvider(ProviderId);
+        impl Provider for FakeStreamingSpeechProvider {
+            fn provider_id(&self) -> &ProviderId {
+                &self.0
+            }
+        }
+        impl StreamingSpeechModelProvider for FakeStreamingSpeechProvider {
+            type Model = FakeStreamingSpeechModel;
+
+            fn streaming_speech_model(
+                &self,
+                model_id: ModelId,
+            ) -> Result<Self::Model, ModelLookupError> {
+                Ok(FakeStreamingSpeechModel(ModelDescriptor::new(
+                    self.0.clone(),
+                    model_id,
+                    ModelFamily::Speech,
+                )))
+            }
+        }
+
+        #[derive(Debug)]
+        struct FakeStreamingTranscriptionModel(ModelDescriptor);
+        impl Model for FakeStreamingTranscriptionModel {
+            fn descriptor(&self) -> &ModelDescriptor {
+                &self.0
+            }
+        }
+        #[async_trait]
+        impl StreamingTranscriptionModel for FakeStreamingTranscriptionModel {
+            async fn stream_transcribe(
+                &self,
+                _request: StreamingTranscriptionRequest,
+                _audio: AudioChunkStream,
+                _options: CallOptions,
+            ) -> Result<TranscriptionStream, Error> {
+                Err(Error::new(ErrorKind::Provider, "stt stream failed"))
+            }
+        }
+
+        struct FakeStreamingTranscriptionProvider(ProviderId);
+        impl Provider for FakeStreamingTranscriptionProvider {
+            fn provider_id(&self) -> &ProviderId {
+                &self.0
+            }
+        }
+        impl StreamingTranscriptionModelProvider for FakeStreamingTranscriptionProvider {
+            type Model = FakeStreamingTranscriptionModel;
+
+            fn streaming_transcription_model(
+                &self,
+                model_id: ModelId,
+            ) -> Result<Self::Model, ModelLookupError> {
+                Ok(FakeStreamingTranscriptionModel(ModelDescriptor::new(
+                    self.0.clone(),
+                    model_id,
+                    ModelFamily::Transcription,
+                )))
+            }
+        }
+
+        let voice_provider = ProviderId::new("eleven").unwrap();
+        let stt_provider = ProviderId::new("deepgram").unwrap();
+        let mut builder = Registry::builder();
+        builder
+            .register(
+                route("audio"),
+                registration(Arc::new(1), Arc::new(AtomicUsize::new(0)), "audio"),
+            )
+            .unwrap()
+            .register_streaming_speech_named(
+                "voice",
+                Arc::new(FakeStreamingSpeechProvider(voice_provider)),
+            )
+            .unwrap()
+            .register_streaming_transcription_named(
+                "stt",
+                Arc::new(FakeStreamingTranscriptionProvider(stt_provider)),
+            )
+            .unwrap()
+            .alias_named("tts-live", "voice")
+            .unwrap();
+        let registry = builder.build().unwrap();
+        assert!(registry.snapshot().has_streaming_speech(&route("voice")));
+        assert!(
+            registry
+                .snapshot()
+                .has_streaming_transcription(&route("stt"))
+        );
+
+        let speech = registry.streaming_speech_model("tts-live:v2").unwrap();
+        assert_eq!(speech.route_id(), Some(&route("voice")));
+        assert_eq!(speech.model_id().as_str(), "v2");
+        let Err(speech_err) = speech
+            .stream_speech(SpeechRequest::new("hello").unwrap(), CallOptions::default())
+            .await
+        else {
+            panic!("fake streaming speech returns error");
+        };
+        assert_eq!(speech_err.context().route.as_ref(), Some(&route("voice")));
+
+        let stt = registry
+            .streaming_transcription_model("stt:nova-3")
+            .unwrap();
+        assert_eq!(stt.route_id(), Some(&route("stt")));
+        assert_eq!(stt.model_id().as_str(), "nova-3");
+
+        // Route without streaming binding reports UnsupportedFamily.
+        let Err(missing) = registry.streaming_speech_model("audio:tts-1") else {
+            panic!("audio route has no streaming speech provider");
+        };
+        assert!(matches!(
+            missing,
+            RegistryResolveError::Model { source, .. }
+                if matches!(
+                    source.as_ref(),
+                    ModelLookupError::UnsupportedFamily {
+                        family: ModelFamily::Speech,
+                        ..
+                    }
+                )
+        ));
+
+        // `Registry::edit()` preserves streaming bindings.
+        let edited = registry.edit().build().unwrap();
+        assert!(edited.streaming_speech_model("voice:v2").is_ok());
+        assert!(edited.streaming_transcription_model("stt:nova-3").is_ok());
     }
 }

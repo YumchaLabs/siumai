@@ -71,6 +71,9 @@ mod portable_video;
 ))]
 #[path = "compat_contract/preset_contract.rs"]
 mod preset_contract;
+#[cfg(feature = "all-compat")]
+#[path = "compat_contract/v013_compat_contract.rs"]
+mod v013_compat_contract;
 #[cfg(feature = "volcengine")]
 #[path = "compat_contract/volcengine_language_contract.rs"]
 mod volcengine_language_contract;

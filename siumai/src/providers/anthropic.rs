@@ -8,6 +8,7 @@ pub use siumai_provider_anthropic::{
     AnthropicResponseUsage,
 };
 
+/// Known Anthropic Claude model ID constants and current model advisories.
 pub mod models {
     pub use siumai_provider_anthropic::{
         CLAUDE_FABLE_5, CLAUDE_FABLE_5_1, CLAUDE_FABLE_5_2, CLAUDE_HAIKU_4_5,
@@ -35,6 +36,7 @@ pub mod options {
     };
 }
 
+/// Message, content, and tool annotations for Anthropic prompt caching and files.
 pub mod annotations {
     pub use siumai_provider_anthropic::{
         AnthropicAnnotationResolver, AnthropicCacheTtl, AnthropicContentOptions,
@@ -43,23 +45,27 @@ pub mod annotations {
     };
 }
 
+/// Anthropic Messages hosted tools, context management, thinking, and codec types.
 pub mod messages {
     pub use siumai_provider_anthropic::{
         AdvisorToolOptions, AnthropicHostedToolBlockRef, AnthropicHostedToolResultKind,
-        AnthropicHostedToolResultRef, AnthropicMcpToolUseRef, AnthropicOpaqueContentExt,
-        AnthropicServerToolUseRef, AnthropicTool, AnthropicToolReference, ClearThinkingEdit,
-        ClearThinkingKeep, ClearToolInputs, ClearToolUsesEdit, CompactionEdit, ComputerToolOptions,
-        ContainerSkill, ContainerSkillType, ContextManagement, ContextManagementEdit,
-        ContextManagementTrigger, FallbackOutputConfig, InferenceGeo, InferenceSpeed,
-        McpAuthorizationToken, McpServer, McpToolConfig, McpToolsetOptions, MessagesCodecError,
-        MessagesContainer, MessagesIterationCacheCreation, MessagesMetadata,
-        MessagesServiceTierPreference, MessagesUsageIteration, MessagesUsageIterationKind,
-        MidConversationToolChange, OnDemandCompaction, OutputEffort, ResponseInclusion,
-        ServerFallback, ServerFallbacks, TextEditorToolOptions, ThinkingDisplay, TokenTaskBudget,
-        ToolCaller, UserLocation, WebFetchToolOptions, WebSearchToolOptions,
+        AnthropicHostedToolResultRef, AnthropicMcpToolListingRef, AnthropicMcpToolUseRef,
+        AnthropicOpaqueContentExt, AnthropicServerToolUseRef, AnthropicTool,
+        AnthropicToolReference, ClearThinkingEdit, ClearThinkingKeep, ClearToolInputs,
+        ClearToolUsesEdit, CompactionEdit, ComputerToolOptions, ContainerSkill, ContainerSkillType,
+        ContextManagement, ContextManagementEdit, ContextManagementTrigger, FallbackOutputConfig,
+        InferenceGeo, InferenceSpeed, McpAuthorizationToken, McpServer, McpToolConfig,
+        McpToolsetOptions, MessagesCodecError, MessagesContainer, MessagesDecodeMode,
+        MessagesIterationCacheCreation, MessagesMetadata, MessagesServiceTierPreference,
+        MessagesUsageIteration, MessagesUsageIterationKind, MidConversationToolChange,
+        OPAQUE_TRUNCATED_TOOL_CALL_KIND, OnDemandCompaction, OutputEffort, ResponseInclusion,
+        ServerFallback, ServerFallbacks, TextEditorToolOptions, ThinkingBlockBinding,
+        ThinkingDisplay, ThinkingPrefixMismatchBehavior, TokenTaskBudget, ToolCaller, UserLocation,
+        WebFetchToolOptions, WebSearchToolOptions, decode_truncated_tool_call,
     };
 }
 
+/// Anthropic-native resource APIs (models, files, message batches, tokens, and skills).
 pub mod resources {
     pub use siumai_provider_anthropic::resources::{
         AnthropicBatchDeleteResult, AnthropicBatchItem, AnthropicBatchList,

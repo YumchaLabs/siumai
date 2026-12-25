@@ -9,6 +9,10 @@ use siumai_core::{
     ProviderScope, SpeechLimits, SpeechModelProvider, TranscriptionModelProvider,
     TypedProviderOptions,
 };
+#[cfg(feature = "streaming")]
+use siumai_core::{StreamingSpeechModelProvider, StreamingTranscriptionModelProvider};
+#[cfg(feature = "streaming")]
+use siumai_transport::AuthApplier;
 use siumai_transport::{
     EndpointError, ProviderHttpTransportSettings, ProviderTransport, TransportConfigError,
 };
@@ -21,6 +25,8 @@ use super::model::ElevenLabsSpeechModel;
 use super::models;
 use super::options::ElevenLabsSpeechOptions;
 use super::profile::ElevenLabsProfile;
+#[cfg(feature = "streaming")]
+use super::streaming::{ElevenLabsStreamingSpeechModel, ElevenLabsStreamingTranscriptionModel};
 use super::transcription::{ElevenLabsTranscriptionModel, ElevenLabsTranscriptionOptions};
 
 /// A synchronously configured ElevenLabs native provider.
@@ -98,6 +104,50 @@ impl ElevenLabsProvider {
     ) -> Result<ElevenLabsTranscriptionModel, ModelLookupError> {
         self.transcription(models::DEFAULT_TRANSCRIPTION)
     }
+
+    /// Create a lightweight streaming speech synthesis handle over ElevenLabs WebSocket
+    /// `stream-input` (and HTTP `/stream`).
+    #[cfg(feature = "streaming")]
+    pub fn streaming_speech(
+        &self,
+        model: impl Into<String>,
+    ) -> Result<ElevenLabsStreamingSpeechModel, ModelLookupError> {
+        self.streaming_speech_model(ModelId::new(model.into())?)
+    }
+
+    /// Construct the canonical streaming speech family handle.
+    #[cfg(feature = "streaming")]
+    pub fn streaming_speech_model(
+        &self,
+        model: ModelId,
+    ) -> Result<ElevenLabsStreamingSpeechModel, ModelLookupError> {
+        Ok(ElevenLabsStreamingSpeechModel::new(
+            self.runtime.clone(),
+            model,
+        ))
+    }
+
+    /// Create a lightweight streaming transcription handle over ElevenLabs Scribe Realtime
+    /// WebSockets (`/v1/speech-to-text/realtime`).
+    #[cfg(feature = "streaming")]
+    pub fn streaming_transcription(
+        &self,
+        model: impl Into<String>,
+    ) -> Result<ElevenLabsStreamingTranscriptionModel, ModelLookupError> {
+        self.streaming_transcription_model(ModelId::new(model.into())?)
+    }
+
+    /// Construct the canonical streaming transcription family handle.
+    #[cfg(feature = "streaming")]
+    pub fn streaming_transcription_model(
+        &self,
+        model: ModelId,
+    ) -> Result<ElevenLabsStreamingTranscriptionModel, ModelLookupError> {
+        Ok(ElevenLabsStreamingTranscriptionModel::new(
+            self.transcription_runtime.clone(),
+            model,
+        ))
+    }
 }
 
 impl Provider for ElevenLabsProvider {
@@ -119,6 +169,27 @@ impl TranscriptionModelProvider for ElevenLabsProvider {
 
     fn transcription_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
         ElevenLabsProvider::transcription_model(self, model)
+    }
+}
+
+#[cfg(feature = "streaming")]
+impl StreamingSpeechModelProvider for ElevenLabsProvider {
+    type Model = ElevenLabsStreamingSpeechModel;
+
+    fn streaming_speech_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        ElevenLabsProvider::streaming_speech_model(self, model)
+    }
+}
+
+#[cfg(feature = "streaming")]
+impl StreamingTranscriptionModelProvider for ElevenLabsProvider {
+    type Model = ElevenLabsStreamingTranscriptionModel;
+
+    fn streaming_transcription_model(
+        &self,
+        model: ModelId,
+    ) -> Result<Self::Model, ModelLookupError> {
+        ElevenLabsProvider::streaming_transcription_model(self, model)
     }
 }
 
@@ -203,25 +274,38 @@ impl ElevenLabsProviderBuilder {
             return Err(ElevenLabsConfigError::ZeroSpeechLimit);
         }
 
+        let auth = self.credential.into_auth();
         let transport = ProviderTransport::builder(self.profile.endpoint().clone())
-            .with_auth(self.credential.into_auth())
+            .with_auth(auth.clone())
             .with_http_transport_settings(self.http_transport_settings)
             .build()?;
         let instance_id = ProviderInstanceId::new();
         let transcription_scope = self.profile.transcription_scope_arc();
+        #[cfg(feature = "streaming")]
+        let streaming_speech_scope = self.profile.streaming_speech_scope_arc()?;
+        #[cfg(feature = "streaming")]
+        let streaming_transcription_scope = self.profile.streaming_transcription_scope_arc()?;
         let runtime = Arc::new(ProviderRuntime {
             scope: self.profile.scope_arc(),
+            #[cfg(feature = "streaming")]
+            streaming_speech_scope,
             instance_id: instance_id.clone(),
             profile: self.profile,
             transport: transport.clone(),
+            #[cfg(feature = "streaming")]
+            auth: auth.clone(),
             default_voice,
             default_options: self.default_options,
             speech_limits: self.speech_limits,
         });
         let transcription_runtime = Arc::new(TranscriptionRuntime {
             scope: transcription_scope,
+            #[cfg(feature = "streaming")]
+            streaming_transcription_scope,
             instance_id,
             transport,
+            #[cfg(feature = "streaming")]
+            auth,
             default_options: self.default_transcription_options,
         });
         let speech = runtime.clone();
@@ -249,9 +333,13 @@ impl ElevenLabsProviderBuilder {
 
 pub(crate) struct ProviderRuntime {
     pub(crate) scope: Arc<ProviderScope>,
+    #[cfg(feature = "streaming")]
+    pub(crate) streaming_speech_scope: Arc<ProviderScope>,
     pub(crate) instance_id: ProviderInstanceId,
     pub(crate) profile: ElevenLabsProfile,
     pub(crate) transport: ProviderTransport,
+    #[cfg(feature = "streaming")]
+    pub(crate) auth: Arc<dyn AuthApplier>,
     pub(crate) default_voice: String,
     default_options: ElevenLabsSpeechOptions,
     speech_limits: Option<SpeechLimits>,
@@ -259,8 +347,12 @@ pub(crate) struct ProviderRuntime {
 
 pub(crate) struct TranscriptionRuntime {
     pub(crate) scope: Arc<ProviderScope>,
+    #[cfg(feature = "streaming")]
+    pub(crate) streaming_transcription_scope: Arc<ProviderScope>,
     pub(crate) instance_id: ProviderInstanceId,
     pub(crate) transport: ProviderTransport,
+    #[cfg(feature = "streaming")]
+    pub(crate) auth: Arc<dyn AuthApplier>,
     default_options: ElevenLabsTranscriptionOptions,
 }
 

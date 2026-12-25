@@ -45,7 +45,8 @@ pub(super) enum ResumedUiPart {
     },
     Citation {
         source_id: String,
-        url: String,
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        url: Option<String>,
         #[serde(default, skip_serializing_if = "Option::is_none")]
         title: Option<String>,
     },
@@ -83,14 +84,11 @@ impl ResumedUiPart {
             ContentPart::Refusal { reason } => Some(Self::Refusal {
                 reason: reason.clone(),
             }),
-            ContentPart::Citation(citation) => {
-                let url = citation.url.as_ref()?.clone();
-                Some(Self::Citation {
-                    source_id: citation.source_id.clone(),
-                    url,
-                    title: citation.title.clone(),
-                })
-            }
+            ContentPart::Citation(citation) => Some(Self::Citation {
+                source_id: citation.source_id.clone(),
+                url: citation.url.clone(),
+                title: citation.title.clone(),
+            }),
             _ => None,
         }
     }
@@ -102,6 +100,7 @@ impl ResumedUiPart {
                 reasoning: true,
                 text,
                 ended: true,
+                citations: Vec::new(),
             },
             Self::Refusal { reason } => ObservedPart::Refusal(reason),
             Self::Citation {

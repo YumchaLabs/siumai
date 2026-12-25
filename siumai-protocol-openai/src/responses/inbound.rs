@@ -13,6 +13,7 @@ use siumai_core::{
     ModelId,
 };
 
+use super::content::ResponsesMessagePhase;
 use crate::inbound::{
     ContentWire, MAX_CONTENT_PARTS, MAX_FUNCTION_TOOLS, MAX_INPUT_ITEMS, TextOrArray, ToolHistory,
     decode_body, deserialize_optional_array, file, function_tool, image, invalid, message_role,
@@ -118,6 +119,7 @@ struct ItemWire {
     kind: ItemKind,
     role: Option<String>,
     content: Option<ContentWire>,
+    phase: Option<String>,
     call_id: Option<String>,
     name: Option<String>,
     arguments: Option<String>,
@@ -211,18 +213,17 @@ pub fn decode_responses_request(body: &[u8]) -> Result<DecodedResponsesRequest, 
         None => {}
     }
     let mut request = LanguageRequest::new(messages);
-    request.generation = GenerationConfig {
-        max_output_tokens: wire.max_output_tokens,
-        temperature: wire.temperature,
-        top_p: wire.top_p,
-        reasoning: wire
-            .reasoning
-            .as_ref()
-            .and_then(|value| value.effort.as_deref())
-            .map(reasoning_effort)
-            .transpose()?,
-        ..GenerationConfig::default()
-    };
+    let mut generation = GenerationConfig::default();
+    generation.max_output_tokens = wire.max_output_tokens;
+    generation.temperature = wire.temperature;
+    generation.top_p = wire.top_p;
+    generation.reasoning = wire
+        .reasoning
+        .as_ref()
+        .and_then(|value| value.effort.as_deref())
+        .map(reasoning_effort)
+        .transpose()?;
+    request.generation = generation;
     for tool in wire.tools.unwrap_or_default() {
         let fields = object(&tool)?;
         if required_string(fields, "type")? != "function" {
@@ -281,7 +282,7 @@ fn decode_item(item: ItemWire, history: &mut ToolHistory) -> Result<Option<Messa
                     "OpenAI Responses tool history requires a function_call_output item",
                 ));
             }
-            match required_item_field(item.content)? {
+            let message = match required_item_field(item.content)? {
                 TextOrArray::Text(text) => Message::text(role, text),
                 TextOrArray::Array(parts) => Message::new(
                     role,
@@ -290,6 +291,22 @@ fn decode_item(item: ItemWire, history: &mut ToolHistory) -> Result<Option<Messa
                         .map(|part| message_part(role, part))
                         .collect::<Result<Vec<_>, _>>()?,
                 ),
+            };
+            if let Some(phase) = item.phase {
+                if role != MessageRole::Assistant {
+                    return Err(invalid(
+                        "OpenAI Responses message phase requires an assistant message",
+                    ));
+                }
+                let annotation = ResponsesMessagePhase::new(phase)?;
+                message
+                    .with_provider_annotation(&annotation)
+                    .map_err(|source| {
+                        invalid("could not retain OpenAI Responses message phase")
+                            .with_source(source)
+                    })?
+            } else {
+                message
             }
         }
         ItemKind::FunctionCall => {

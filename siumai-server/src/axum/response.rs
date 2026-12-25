@@ -237,8 +237,25 @@ pub(crate) fn protocol_json_response(
 pub(crate) fn invalid_public_model_response(
     error_body: impl FnOnce(StatusCode, &'static str) -> serde_json::Value,
 ) -> Response<Body> {
+    invalid_public_model_response_with_policy(error_body, &GatewayPolicy::default())
+}
+
+#[cfg(any(
+    feature = "anthropic-sse",
+    feature = "gemini-sse",
+    feature = "openai-responses-sse",
+    feature = "openai-sse"
+))]
+pub(crate) fn invalid_public_model_response_with_policy(
+    error_body: impl FnOnce(StatusCode, &'static str) -> serde_json::Value,
+    policy: &GatewayPolicy,
+) -> Response<Body> {
     let status = StatusCode::BAD_REQUEST;
-    protocol_error_response(status, error_body(status, "invalid public model ID"))
+    protocol_error_response_with_policy(
+        status,
+        error_body(status, "invalid public model ID"),
+        policy,
+    )
 }
 
 #[cfg(any(
@@ -248,15 +265,28 @@ pub(crate) fn invalid_public_model_response(
     feature = "openai-sse"
 ))]
 fn protocol_error_response(status: StatusCode, value: serde_json::Value) -> Response {
-    let policy = GatewayPolicy::default();
+    protocol_error_response_with_policy(status, value, &GatewayPolicy::default())
+}
+
+#[cfg(any(
+    feature = "anthropic-sse",
+    feature = "gemini-sse",
+    feature = "openai-responses-sse",
+    feature = "openai-sse"
+))]
+fn protocol_error_response_with_policy(
+    status: StatusCode,
+    value: serde_json::Value,
+    policy: &GatewayPolicy,
+) -> Response {
     match bounded_json_vec(&value, policy.limits().json_response_bytes()) {
-        Ok(body) => build_json_response(status, body, None, &policy),
+        Ok(body) => build_json_response(status, body, None, policy),
         Err(_) => error_response(
             status,
             "serialization_failed",
             "server response serialization failed",
             None,
-            &policy,
+            policy,
         ),
     }
 }

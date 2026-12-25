@@ -19,6 +19,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 
 [dependencies]
 async-stream.workspace = true
+async-trait.workspace = true
 futures.workspace = true
 jsonschema = { workspace = true, default-features = false, optional = true }
 schemars.workspace = true
@@ -35,4 +36,3 @@ default = ["json-schema"]
 json-schema = ["dep:jsonschema"]
 
 [dev-dependencies]
-async-trait.workspace = true

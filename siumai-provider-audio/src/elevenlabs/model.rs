@@ -53,6 +53,11 @@ impl ElevenLabsSpeechModel {
         request: &SpeechRequest,
         options: &ElevenLabsSpeechOptions,
     ) -> Result<PreparedSpeechRequest, Error> {
+        if request.instructions().is_some() {
+            return Err(Error::unsupported(
+                "ElevenLabs speech synthesis does not support free-form instructions",
+            ));
+        }
         let model = self.model_id().as_str();
         if models::is_transcription(model) {
             return Err(Error::new(
@@ -184,7 +189,7 @@ struct PreparedSpeechRequest {
     output_format: String,
 }
 
-fn normalize_output_format(format: Option<&str>) -> Result<String, Error> {
+pub(super) fn normalize_output_format(format: Option<&str>) -> Result<String, Error> {
     let format = format.unwrap_or(DEFAULT_OUTPUT_FORMAT).trim();
     let mapped = match format {
         "mp3" | "mp3_128" => DEFAULT_OUTPUT_FORMAT,
@@ -210,7 +215,7 @@ fn normalize_output_format(format: Option<&str>) -> Result<String, Error> {
     Ok(mapped.to_string())
 }
 
-fn inferred_media_type(output_format: &str) -> &'static str {
+pub(super) fn inferred_media_type(output_format: &str) -> &'static str {
     match output_format.split('_').next() {
         Some("mp3") => "audio/mpeg",
         Some("wav") => "audio/wav",
@@ -221,14 +226,14 @@ fn inferred_media_type(output_format: &str) -> &'static str {
     }
 }
 
-fn sample_rate(output_format: &str) -> Option<u32> {
+pub(super) fn sample_rate(output_format: &str) -> Option<u32> {
     output_format
         .split('_')
         .nth(1)
         .and_then(|value| value.parse().ok())
 }
 
-fn option_error(source: ProviderOptionError) -> Error {
+pub(super) fn option_error(source: ProviderOptionError) -> Error {
     Error::new(
         ErrorKind::InvalidInput,
         "provider options are invalid for ElevenLabs speech synthesis",
@@ -236,7 +241,7 @@ fn option_error(source: ProviderOptionError) -> Error {
     .with_source(source)
 }
 
-fn request_serialization_error(source: serde_json::Error) -> Error {
+pub(super) fn request_serialization_error(source: serde_json::Error) -> Error {
     Error::new(
         ErrorKind::InvalidInput,
         "ElevenLabs speech request could not be encoded",
@@ -244,7 +249,7 @@ fn request_serialization_error(source: serde_json::Error) -> Error {
     .with_source(source)
 }
 
-fn request_build_error(source: RequestBuildError) -> Error {
+pub(super) fn request_build_error(source: RequestBuildError) -> Error {
     Error::new(
         ErrorKind::InvalidInput,
         "ElevenLabs speech request violates the transport contract",
@@ -252,7 +257,7 @@ fn request_build_error(source: RequestBuildError) -> Error {
     .with_source(source)
 }
 
-fn response_error(response: TransportResponse) -> Error {
+pub(super) fn response_error(response: TransportResponse) -> Error {
     let (status, headers, body) = response.into_parts();
     let provider_code = provider_error_code(&body);
     let kind = match (status, provider_code.as_deref()) {
@@ -288,7 +293,7 @@ fn provider_error_code(body: &[u8]) -> Option<String> {
         .map(str::to_owned)
 }
 
-fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
+pub(super) fn response_request_id(headers: &ResponseHeaders) -> Option<String> {
     REQUEST_ID_HEADERS
         .into_iter()
         .find_map(|name| headers.expose().get(name))
@@ -470,7 +475,10 @@ mod tests {
 
         let model = provider(&server).speech(models::DEFAULT).unwrap();
         let error = model
-            .synthesize(SpeechRequest::new("hello").unwrap(), CallOptions::default())
+            .synthesize(
+                SpeechRequest::new("hello").unwrap(),
+                CallOptions::default().without_retry(),
+            )
             .await
             .unwrap_err();
 
@@ -537,5 +545,19 @@ mod tests {
                 .plan(&request, &ElevenLabsSpeechOptions::new())
                 .is_ok()
         );
+
+        let instructions_err = provider
+            .speech(models::DEFAULT)
+            .unwrap()
+            .synthesize(
+                SpeechRequest::new("hello")
+                    .unwrap()
+                    .with_instructions("whisper")
+                    .unwrap(),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(instructions_err.kind(), ErrorKind::Unsupported);
     }
 }

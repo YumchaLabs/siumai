@@ -21,6 +21,14 @@ pub const PROTOCOL_ID: &str = "elevenlabs-native";
 pub const API_MODE_ID: &str = "text-to-speech";
 pub const TRANSCRIPTION_PROTOCOL_ID: &str = "elevenlabs-speech-to-text";
 pub const TRANSCRIPTION_API_MODE_ID: &str = "batch-transcription";
+#[cfg(feature = "streaming")]
+pub const STREAMING_SPEECH_PROTOCOL_ID: &str = "elevenlabs-stream-input";
+#[cfg(feature = "streaming")]
+pub const STREAMING_SPEECH_API_MODE_ID: &str = "stream-speech";
+#[cfg(feature = "streaming")]
+pub const STREAMING_TRANSCRIPTION_PROTOCOL_ID: &str = "elevenlabs-scribe-realtime";
+#[cfg(feature = "streaming")]
+pub const STREAMING_TRANSCRIPTION_API_MODE_ID: &str = "realtime-transcription";
 pub const VERIFIED_ON: &str = "2026-12-10";
 pub const OFFICIAL_SOURCE: &str = "https://elevenlabs.io/docs/api-reference/text-to-speech/convert";
 pub const MODEL_SOURCE: &str = "https://elevenlabs.io/docs/overview/models";
@@ -223,6 +231,36 @@ impl ElevenLabsProfile {
 
     pub(crate) fn transcription_scope_arc(&self) -> Arc<ProviderScope> {
         self.transcription_scope.clone()
+    }
+
+    #[cfg(feature = "streaming")]
+    pub(crate) fn streaming_speech_scope_arc(
+        &self,
+    ) -> Result<Arc<ProviderScope>, ElevenLabsConfigError> {
+        let mut scope = ProviderScope::new(self.scope.provider_id().clone())
+            .with_protocol(siumai_core::ProtocolId::new(STREAMING_SPEECH_PROTOCOL_ID)?)
+            .with_api_mode(siumai_core::ApiModeId::new(STREAMING_SPEECH_API_MODE_ID)?);
+        if let Some(platform) = self.scope.platform() {
+            scope = scope.with_platform(platform.clone());
+        }
+        Ok(Arc::new(scope))
+    }
+
+    #[cfg(feature = "streaming")]
+    pub(crate) fn streaming_transcription_scope_arc(
+        &self,
+    ) -> Result<Arc<ProviderScope>, ElevenLabsConfigError> {
+        let mut scope = ProviderScope::new(self.transcription_scope.provider_id().clone())
+            .with_protocol(siumai_core::ProtocolId::new(
+                STREAMING_TRANSCRIPTION_PROTOCOL_ID,
+            )?)
+            .with_api_mode(siumai_core::ApiModeId::new(
+                STREAMING_TRANSCRIPTION_API_MODE_ID,
+            )?);
+        if let Some(platform) = self.transcription_scope.platform() {
+            scope = scope.with_platform(platform.clone());
+        }
+        Ok(Arc::new(scope))
     }
 
     pub fn limits_for(&self, model: &ModelId) -> SpeechLimits {

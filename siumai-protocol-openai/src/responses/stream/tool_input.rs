@@ -52,9 +52,6 @@ impl ResponsesStreamDecoder {
             return Ok(Vec::new());
         }
         append_tool_input(&mut assembly.input, delta)?;
-        if custom {
-            return Ok(Vec::new());
-        }
         Ok(vec![LanguageStreamEvent::ToolInputDelta {
             id: assembly.call_id.clone(),
             delta: delta.to_owned(),
@@ -107,7 +104,7 @@ impl ResponsesStreamDecoder {
             ));
         };
         let mut events = Vec::new();
-        if !custom && let Some(delta) = suffix {
+        if let Some(delta) = suffix {
             events.push(LanguageStreamEvent::ToolInputDelta {
                 id: assembly.call_id.clone(),
                 delta,
@@ -146,18 +143,16 @@ impl ResponsesStreamDecoder {
                 done: false,
             },
         );
-        if !custom {
-            events.push(LanguageStreamEvent::ToolInputStart {
+        events.push(LanguageStreamEvent::ToolInputStart {
+            id: call_id.to_string(),
+            name: name.to_string(),
+            owner: ExecutionOwner::Local,
+        });
+        if !initial_input.is_empty() {
+            events.push(LanguageStreamEvent::ToolInputDelta {
                 id: call_id.to_string(),
-                name: name.to_string(),
-                owner: ExecutionOwner::Local,
+                delta: initial_input.to_string(),
             });
-            if !initial_input.is_empty() {
-                events.push(LanguageStreamEvent::ToolInputDelta {
-                    id: call_id.to_string(),
-                    delta: initial_input.to_string(),
-                });
-            }
         }
         Ok(())
     }
@@ -212,6 +207,7 @@ impl ResponsesStreamDecoder {
         &mut self,
         item_id: &str,
         call: &CustomToolCallItemWire,
+        events: &mut Vec<LanguageStreamEvent>,
     ) -> Result<(), Error> {
         ensure_tool_input_limit(&call.input)?;
         let assembly = self.tool_inputs.get_mut(item_id).ok_or_else(|| {
@@ -222,8 +218,22 @@ impl ResponsesStreamDecoder {
                 "OpenAI custom tool call changed its established tool kind",
             ));
         }
+        let suffix = if !assembly.done {
+            call.input
+                .strip_prefix(&assembly.input)
+                .filter(|suffix| !suffix.is_empty())
+                .map(str::to_owned)
+        } else {
+            None
+        };
         let input_conflict = (assembly.done && assembly.input != call.input)
             || (!assembly.done && !call.input.starts_with(&assembly.input));
+        if let Some(delta) = suffix {
+            events.push(LanguageStreamEvent::ToolInputDelta {
+                id: assembly.call_id.clone(),
+                delta,
+            });
+        }
         assembly.input.clone_from(&call.input);
         assembly.done = true;
         if input_conflict {

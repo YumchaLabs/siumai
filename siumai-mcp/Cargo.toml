@@ -12,7 +12,13 @@ readme = "README.md"
 keywords = ["llm", "ai", "mcp", "tools"]
 categories = ["api-bindings"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
+async-trait.workspace = true
+base64.workspace = true
 futures-util.workspace = true
 http.workspace = true
 jsonschema.workspace = true
@@ -29,6 +35,7 @@ sha2.workspace = true
 siumai-core.workspace = true
 siumai-runtime.workspace = true
 siumai-transport.workspace = true
+# Must stay on 0.2.x to match `rmcp 3.17`'s public `StreamableHttpClient` trait signature.
 sse-stream = "0.2.6"
 thiserror.workspace = true
 tokio.workspace = true
@@ -36,6 +43,4 @@ tokio-util.workspace = true
 url.workspace = true
 
 [dev-dependencies]
-async-trait.workspace = true
-base64.workspace = true
 tokio-rustls.workspace = true

@@ -68,6 +68,14 @@ impl TryFrom<&str> for SessionLineageId {
     }
 }
 
+impl std::str::FromStr for SessionLineageId {
+    type Err = SessionLineageIdError;
+
+    fn from_str(value: &str) -> Result<Self, Self::Err> {
+        Self::new(value)
+    }
+}
+
 impl<'de> Deserialize<'de> for SessionLineageId {
     fn deserialize<D>(deserializer: D) -> Result<Self, D::Error>
     where
@@ -82,12 +90,19 @@ impl<'de> Deserialize<'de> for SessionLineageId {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, thiserror::Error)]
 #[non_exhaustive]
 pub enum SessionLineageIdError {
+    /// Identifier was empty or whitespace-only.
     #[error("session lineage identifier must not be empty")]
     Empty,
+    /// Identifier contained leading or trailing whitespace.
     #[error("session lineage identifier must not contain surrounding whitespace")]
     SurroundingWhitespace,
+    /// Identifier exceeded the maximum allowed UTF-8 byte length.
     #[error("session lineage identifier must not exceed {maximum} bytes")]
-    TooLong { maximum: usize },
+    TooLong {
+        /// Maximum permitted byte length.
+        maximum: usize,
+    },
+    /// Identifier contained ASCII or Unicode control characters.
     #[error("session lineage identifier must not contain control characters")]
     ControlCharacter,
 }
@@ -96,8 +111,11 @@ pub enum SessionLineageIdError {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum SessionTransportKind {
+    /// Bidirectional WebSocket transport.
     WebSocket,
+    /// Real-time WebRTC peer connection transport.
     WebRtc,
+    /// Full-duplex HTTP streaming transport.
     HttpDuplex,
 }
 
@@ -105,13 +123,16 @@ pub enum SessionTransportKind {
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum SessionCloseOrigin {
+    /// Closed by the local client application.
     Local,
+    /// Closed by the remote provider peer.
     Remote,
 }
 
 /// Sanitized metadata associated with a clean session close.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionCloseMetadata {
+    /// Which peer initiated the close.
     pub origin: SessionCloseOrigin,
     /// A transport-specific numeric close code, when the transport has one.
     pub transport_code: Option<u32>,
@@ -120,6 +141,7 @@ pub struct SessionCloseMetadata {
 }
 
 impl SessionCloseMetadata {
+    /// Create close metadata for a locally initiated clean close.
     pub fn local() -> Self {
         Self {
             origin: SessionCloseOrigin::Local,
@@ -128,6 +150,7 @@ impl SessionCloseMetadata {
         }
     }
 
+    /// Create close metadata for a remotely initiated clean close.
     pub fn remote() -> Self {
         Self {
             origin: SessionCloseOrigin::Remote,
@@ -136,11 +159,13 @@ impl SessionCloseMetadata {
         }
     }
 
+    /// Attach a transport-specific numeric close code (for example WebSocket status `1000`).
     pub fn with_transport_code(mut self, transport_code: u32) -> Self {
         self.transport_code = Some(transport_code);
         self
     }
 
+    /// Attach a bounded public diagnostic close reason.
     pub fn with_reason(mut self, reason: PublicDiagnosticText) -> Self {
         self.reason = Some(reason);
         self
@@ -157,15 +182,18 @@ pub struct SessionCloseRequest {
 }
 
 impl SessionCloseRequest {
+    /// Create an empty graceful close request with default transport close semantics.
     pub fn new() -> Self {
         Self::default()
     }
 
+    /// Set a transport-specific numeric close code.
     pub fn with_transport_code(mut self, transport_code: u32) -> Self {
         self.transport_code = Some(transport_code);
         self
     }
 
+    /// Set a bounded public diagnostic close reason.
     pub fn with_reason(mut self, reason: PublicDiagnosticText) -> Self {
         self.reason = Some(reason);
         self
@@ -178,12 +206,16 @@ impl SessionCloseRequest {
 /// private diagnostics rather than being copied into this serializable value.
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 pub struct SessionFailure {
+    /// Stable classification of the terminal session failure.
     pub kind: ErrorKind,
+    /// Bounded public diagnostic description of the failure.
     pub message: PublicDiagnosticText,
+    /// Optional provider or transport hint indicating whether reconnecting may succeed.
     pub retryable: Option<bool>,
 }
 
 impl SessionFailure {
+    /// Create a sanitized [`SessionFailure`] with unknown retryability.
     pub fn new(kind: ErrorKind, message: PublicDiagnosticText) -> Self {
         Self {
             kind,
@@ -192,6 +224,7 @@ impl SessionFailure {
         }
     }
 
+    /// Record whether establishing a replacement session may be safe to retry.
     pub fn with_retryable(mut self, retryable: bool) -> Self {
         self.retryable = Some(retryable);
         self
@@ -202,13 +235,19 @@ impl SessionFailure {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum SessionTerminal {
+    /// Session ended cleanly by local or remote close.
     Closed(SessionCloseMetadata),
+    /// Session was terminated due to cancellation.
     Cancelled {
+        /// Optional bounded cancellation reason.
         reason: Option<PublicDiagnosticText>,
     },
+    /// Session ended because its server-side lifetime or lease expired.
     Expired {
+        /// Optional bounded expiration explanation.
         reason: Option<PublicDiagnosticText>,
     },
+    /// Session ended due to an established transport or protocol failure.
     Failed(SessionFailure),
 }
 
@@ -216,7 +255,9 @@ pub enum SessionTerminal {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum SessionIncoming<Event> {
+    /// A provider-native inbound session event.
     Event(Event),
+    /// Authoritative terminal lifecycle state closing the session.
     Terminal(SessionTerminal),
 }
 

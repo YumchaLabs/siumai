@@ -8,6 +8,7 @@ use std::time::Instant;
 use futures::StreamExt;
 use futures::stream::FuturesUnordered;
 use siumai_core::{Cancellation, ToolOutcome, ToolResult};
+use tracing::Instrument;
 
 use crate::sdk::Callbacks;
 use crate::tool::{
@@ -338,6 +339,13 @@ impl ToolAttemptContext {
         );
         let IndexedAuthorizedCall { ordinal, mut call } = request;
         let request = call.request().clone();
+        let tool_span = tracing::info_span!(
+            "siumai.agent.tool",
+            step = self.step,
+            tool.name = %request.name(),
+            tool.call_id_present = !request.call_id().is_empty(),
+            status = tracing::field::Empty,
+        );
         if let Some(hook) = &self.callbacks.tool_start {
             hook(&ToolStartEvent {
                 step: self.step,
@@ -359,7 +367,8 @@ impl ToolAttemptContext {
             .delegation
             .start_attempt(&request, Some(deadline), None);
         let outcome = match wait_for(
-            call.dispatch(&self.cancellation, &self.delegation, &dispatch),
+            call.dispatch(&self.cancellation, &self.delegation, &dispatch)
+                .instrument(tool_span.clone()),
             &self.cancellation,
             deadline,
             kind,
@@ -378,6 +387,19 @@ impl ToolAttemptContext {
                     .map_or_else(Halt::cancelled, Halt::indeterminate),
             ),
         };
+        let status = match &outcome {
+            ToolAttemptOutcome::Completed(Ok(result)) => match &result.outcome {
+                ToolOutcome::Success { .. } => "success",
+                ToolOutcome::Parts { .. } => "parts",
+                ToolOutcome::Denied { .. } => "denied",
+                ToolOutcome::ExecutionFailed { .. } => "execution_failed",
+                ToolOutcome::Cancelled { .. } => "cancelled",
+                _ => "other",
+            },
+            ToolAttemptOutcome::Completed(Err(_)) => "failed",
+            ToolAttemptOutcome::Stopped(_) => "stopped",
+        };
+        tool_span.record("status", status);
         self.delegation.finish_attempt(&dispatch);
         ToolAttempt {
             ordinal,

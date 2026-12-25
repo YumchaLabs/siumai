@@ -32,7 +32,9 @@ mod provider;
 mod rerank;
 mod sigv4;
 
-pub use annotations::{BedrockCachePoint, BedrockCacheTtl, BedrockDocumentCitations};
+pub use annotations::{
+    BedrockCachePoint, BedrockCacheTtl, BedrockDocumentCitations, BedrockS3SourceAnnotation,
+};
 pub use auth::{
     BedrockCredential, BedrockCredentialError, BedrockCredentialSource, BedrockSigV4Credentials,
 };
@@ -45,8 +47,8 @@ pub use image::{BedrockImageModel, BedrockImageOptions, BedrockImageQuality, Bed
 pub use image_edit::{BedrockImageEditModel, BedrockImageEditOptions, BedrockOutpaintingMode};
 pub use options::{
     BedrockConverseOptions, BedrockGuardrailConfig, BedrockGuardrailStreamProcessingMode,
-    BedrockGuardrailTrace, BedrockPerformanceLatency, BedrockReasoningConfig,
-    BedrockReasoningEffort, BedrockServiceTier,
+    BedrockGuardrailTrace, BedrockModelFamily, BedrockPerformanceLatency, BedrockReasoningConfig,
+    BedrockReasoningEffort, BedrockServiceTier, BedrockThinkingDisplay,
 };
 pub use profile::{
     BEDROCK_CONVERSE_API_MODE_ID, BEDROCK_INVOKE_API_MODE_ID, BEDROCK_PROVIDER_ID,

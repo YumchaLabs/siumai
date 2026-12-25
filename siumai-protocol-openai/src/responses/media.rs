@@ -130,6 +130,14 @@ impl RequestMediaEncoder {
         Ok(Some(block))
     }
 
+    pub(super) fn encode_tool_output_media(
+        &self,
+        media: &MediaPart,
+        maximum_bytes: Option<usize>,
+    ) -> Result<Value, Error> {
+        encode_media(media, self.dialect, false, maximum_bytes)
+    }
+
     fn encode_audio(
         &mut self,
         part: &ContentPart,

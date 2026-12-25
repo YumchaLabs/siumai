@@ -12,6 +12,7 @@ use siumai_transport::{
 };
 
 use super::NativeRuntime;
+use crate::request_policy::{MCP_CLIENT_BETA, resolve_explicit_mcp_client_beta};
 
 pub(crate) const ANTHROPIC_VERSION_HEADER: HeaderName =
     HeaderName::from_static("anthropic-version");
@@ -43,9 +44,17 @@ pub(crate) fn headers(
         )
         .map_err(|source| request_error("failed to build Anthropic version header", source))?;
 
+    let explicit_mcp_beta =
+        resolve_explicit_mcp_client_beta(runtime.beta_features.iter().map(String::as_str))?;
     let mut beta = BTreeSet::new();
     beta.extend(runtime.beta_features.iter().map(String::as_str));
-    beta.extend(additional_beta.iter().copied());
+    for feature in additional_beta.iter().copied() {
+        if feature == MCP_CLIENT_BETA && explicit_mcp_beta.is_some() {
+            continue;
+        }
+        beta.insert(feature);
+    }
+    resolve_explicit_mcp_client_beta(beta.iter().copied())?;
     if !beta.is_empty() {
         let value = beta.into_iter().collect::<Vec<_>>().join(",");
         headers = headers

@@ -12,10 +12,11 @@ mod wire;
 pub use crate::inbound::{AssistantRefusal, FunctionToolStrict, MAX_INBOUND_REQUEST_BYTES};
 pub use dialect::{
     ChatCompletionsAudioInput, ChatCompletionsDialect, ChatCompletionsStreamEndPolicy,
-    DialectError, MaxOutputTokensField, WireFieldName,
+    ContentThinkingMode, DialectError, MaxOutputTokensField, ReasoningTokenAccounting,
+    WireFieldName,
 };
 pub use inbound::{DecodedChatCompletionsRequest, decode_chat_completions_request};
-pub use reasoning::REASONING_DETAILS_OPAQUE_KIND;
+pub use reasoning::{REASONING_DETAILS_OPAQUE_KIND, TOOL_CALL_EXTRA_CONTENT_OPAQUE_KIND};
 pub use request::{
     CHAT_COMPLETIONS_TARGET, ChatRequestEncodingOptions, encode_request,
     encode_request_with_options, encode_request_with_options_and_resolver,

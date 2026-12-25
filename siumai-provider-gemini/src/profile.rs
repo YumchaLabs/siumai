@@ -238,9 +238,9 @@ impl GeminiProfile {
             ProtocolContractId::new("gemini-model-deprecations-2026-12-21")?,
         );
         for (model, replacement) in current_interactions_models()
-            .into_iter()
+            .iter()
+            .copied()
             .chain([
-                GEMINI_HELIUM,
                 GEMINI_3_8_FLASH,
                 GEMINI_3_6_FLASH,
                 GEMINI_3_5_FLASH_LITE,
@@ -666,8 +666,7 @@ mod tests {
         .unwrap();
         let catalog = profile.provider_profile().catalog().unwrap();
         let verified = Date::new(2026, 12, 21).ok().unwrap();
-        for model in current_interactions_models().into_iter().chain([
-            GEMINI_HELIUM,
+        for model in current_interactions_models().iter().copied().chain([
             GEMINI_3_8_FLASH,
             crate::GEMINI_NANO_BANANA_2_1,
             GEMINI_NANO_BANANA_3,

@@ -1,10 +1,47 @@
+use std::collections::BTreeSet;
+
 use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::{Value, json};
 use siumai_core::{Error, MediaData, MediaPart};
 
+use crate::BedrockS3SourceAnnotation;
+
 const MAX_IMAGE_BYTES: usize = 3_932_160;
 const MAX_DOCUMENT_BYTES: usize = 4_718_592;
+const MAX_VIDEO_BYTES: usize = 25 * 1024 * 1024;
 const MAX_IMAGE_EDGE: u32 = 8000;
+const MAX_S3_URI_BYTES: usize = 1024;
+
+/// Tracks document block names across one Bedrock Converse request so repeated
+/// or unnamed attachments are deterministically deduplicated (`document`, `document-2`, ...).
+#[derive(Default)]
+pub(super) struct DocumentNameRegistry {
+    used: BTreeSet<String>,
+}
+
+impl DocumentNameRegistry {
+    pub(super) fn next_name(&mut self, raw_name: Option<&str>) -> String {
+        let base = document_name(raw_name.unwrap_or_default());
+        if self.used.insert(base.clone()) {
+            return base;
+        }
+        let mut suffix: usize = 2;
+        loop {
+            let suffix_text = format!("-{suffix}");
+            let max_prefix = 200_usize.saturating_sub(suffix_text.len());
+            let prefix = base[..base.len().min(max_prefix)].trim_end();
+            let candidate = if prefix.is_empty() {
+                format!("document{suffix_text}")
+            } else {
+                format!("{prefix}{suffix_text}")
+            };
+            if self.used.insert(candidate.clone()) {
+                return candidate;
+            }
+            suffix = suffix.saturating_add(1);
+        }
+    }
+}
 
 pub(super) struct InlineMedia<'a> {
     bytes: &'a [u8],
@@ -32,24 +69,86 @@ pub(super) fn image_format(mime: &str) -> Option<&'static str> {
     })
 }
 
-pub(super) fn plan_image(media: &MediaPart) -> Result<(Value, InlineMedia<'_>), Error> {
-    let format = image_format(&media.media_type)
-        .ok_or_else(|| Error::unsupported("unsupported Bedrock image media type"))?;
-    let bytes = inline_bytes(media, MAX_IMAGE_BYTES)?;
-    validate_dimensions(format, bytes)?;
-    Ok((
-        json!({"image": {"format": format, "source": {"bytes": ""}}}),
-        InlineMedia {
-            bytes,
-            key: "image",
-        },
-    ))
+pub(super) fn video_format(mime: &str) -> Option<&'static str> {
+    Some(match mime {
+        "video/x-matroska" => "mkv",
+        "video/quicktime" => "mov",
+        "video/mp4" => "mp4",
+        "video/webm" => "webm",
+        "video/x-flv" => "flv",
+        "video/mpeg" => "mpeg",
+        "video/mpg" => "mpg",
+        "video/wmv" | "video/x-ms-wmv" => "wmv",
+        "video/3gpp" => "three_gp",
+        _ => return None,
+    })
 }
 
-pub(super) fn plan_document(
-    media: &MediaPart,
+pub(super) fn plan_image<'a>(
+    media: &'a MediaPart,
+    s3_annotation: Option<&BedrockS3SourceAnnotation>,
+) -> Result<(Value, Option<InlineMedia<'a>>), Error> {
+    let format = image_format(&media.media_type)
+        .ok_or_else(|| Error::unsupported("unsupported Bedrock image media type"))?;
+    match &media.data {
+        MediaData::Bytes(bytes) => {
+            reject_s3_annotation_for_bytes(s3_annotation)?;
+            let bytes = validate_inline_bytes(bytes, MAX_IMAGE_BYTES)?;
+            validate_dimensions(format, bytes)?;
+            Ok((
+                json!({"image": {"format": format, "source": {"bytes": ""}}}),
+                Some(InlineMedia {
+                    bytes,
+                    key: "image",
+                }),
+            ))
+        }
+        MediaData::Url(url) => {
+            let s3 = s3_location(url, s3_annotation)?;
+            Ok((
+                json!({"image": {"format": format, "source": {"s3Location": s3}}}),
+                None,
+            ))
+        }
+        _ => Err(Error::unsupported("unsupported Bedrock image media source")),
+    }
+}
+
+pub(super) fn plan_video<'a>(
+    media: &'a MediaPart,
+    s3_annotation: Option<&BedrockS3SourceAnnotation>,
+) -> Result<(Value, Option<InlineMedia<'a>>), Error> {
+    let format = video_format(&media.media_type)
+        .ok_or_else(|| Error::unsupported("unsupported Bedrock video media type"))?;
+    match &media.data {
+        MediaData::Bytes(bytes) => {
+            reject_s3_annotation_for_bytes(s3_annotation)?;
+            let bytes = validate_inline_bytes(bytes, MAX_VIDEO_BYTES)?;
+            Ok((
+                json!({"video": {"format": format, "source": {"bytes": ""}}}),
+                Some(InlineMedia {
+                    bytes,
+                    key: "video",
+                }),
+            ))
+        }
+        MediaData::Url(url) => {
+            let s3 = s3_location(url, s3_annotation)?;
+            Ok((
+                json!({"video": {"format": format, "source": {"s3Location": s3}}}),
+                None,
+            ))
+        }
+        _ => Err(Error::unsupported("unsupported Bedrock video media source")),
+    }
+}
+
+pub(super) fn plan_document<'a>(
+    media: &'a MediaPart,
     citations: bool,
-) -> Result<(Value, Option<InlineMedia<'_>>), Error> {
+    s3_annotation: Option<&BedrockS3SourceAnnotation>,
+    names: &mut DocumentNameRegistry,
+) -> Result<(Value, Option<InlineMedia<'a>>), Error> {
     let format = match media.media_type.as_str() {
         "application/pdf" => "pdf",
         "text/csv" => "csv",
@@ -66,28 +165,42 @@ pub(super) fn plan_document(
             ));
         }
     };
-    let bytes = inline_bytes(media, MAX_DOCUMENT_BYTES)?;
-    let name = document_name(media.name.as_deref().unwrap_or_default());
+    let name = names.next_name(media.name.as_deref());
     let mut block = json!({"document": {"format": format, "name": name}});
     if citations {
         block["document"]["citations"] = json!({"enabled": true});
-        if format == "txt" {
-            let text = std::str::from_utf8(bytes).map_err(|source| {
-                Error::invalid_input("Bedrock cited plain text must be UTF-8").with_source(source)
-            })?;
-            // Include escaped text in the normal JSON size check.
-            block["document"]["source"] = json!({"text": text});
-            return Ok((block, None));
-        }
     }
-    block["document"]["source"] = json!({"bytes": ""});
-    Ok((
-        block,
-        Some(InlineMedia {
-            bytes,
-            key: "document",
-        }),
-    ))
+    match &media.data {
+        MediaData::Bytes(bytes) => {
+            reject_s3_annotation_for_bytes(s3_annotation)?;
+            let bytes = validate_inline_bytes(bytes, MAX_DOCUMENT_BYTES)?;
+            if citations && format == "txt" {
+                let text = std::str::from_utf8(bytes).map_err(|source| {
+                    Error::invalid_input("Bedrock cited plain text must be UTF-8")
+                        .with_source(source)
+                })?;
+                // Include escaped text in the normal JSON size check.
+                block["document"]["source"] = json!({"text": text});
+                return Ok((block, None));
+            }
+            block["document"]["source"] = json!({"bytes": ""});
+            Ok((
+                block,
+                Some(InlineMedia {
+                    bytes,
+                    key: "document",
+                }),
+            ))
+        }
+        MediaData::Url(url) => {
+            let s3 = s3_location(url, s3_annotation)?;
+            block["document"]["source"] = json!({"s3Location": s3});
+            Ok((block, None))
+        }
+        _ => Err(Error::unsupported(
+            "unsupported Bedrock document media source",
+        )),
+    }
 }
 
 pub(super) fn validate_encoded_image(image: &Value) -> Result<(), Error> {
@@ -118,18 +231,74 @@ pub(super) fn validate_encoded_image(image: &Value) -> Result<(), Error> {
     validate_dimensions(format, &bytes)
 }
 
-fn inline_bytes(media: &MediaPart, maximum: usize) -> Result<&[u8], Error> {
-    let MediaData::Bytes(bytes) = &media.data else {
-        return Err(Error::unsupported(
-            "Bedrock media input requires inline bytes",
+fn reject_s3_annotation_for_bytes(
+    s3_annotation: Option<&BedrockS3SourceAnnotation>,
+) -> Result<(), Error> {
+    if s3_annotation.is_some() {
+        return Err(Error::invalid_input(
+            "Bedrock S3 source annotations require an s3:// media URL",
         ));
-    };
+    }
+    Ok(())
+}
+
+fn validate_inline_bytes(bytes: &[u8], maximum: usize) -> Result<&[u8], Error> {
     if bytes.is_empty() || bytes.len() > maximum {
         return Err(Error::invalid_input(
             "Bedrock inline media exceeds its size constraints",
         ));
     }
     Ok(bytes)
+}
+
+fn s3_location(
+    uri: &str,
+    s3_annotation: Option<&BedrockS3SourceAnnotation>,
+) -> Result<Value, Error> {
+    let Some(rest) = uri
+        .strip_prefix("s3://")
+        .or_else(|| uri.strip_prefix("S3://"))
+    else {
+        return Err(Error::unsupported(
+            "Bedrock media URL input only supports s3:// URIs",
+        ));
+    };
+    if uri.len() > MAX_S3_URI_BYTES || uri.chars().any(|ch| ch.is_control() || ch.is_whitespace()) {
+        return Err(Error::invalid_input("invalid Bedrock s3:// media URI"));
+    }
+    let Some((bucket, key)) = rest.split_once('/') else {
+        return Err(Error::invalid_input(
+            "Bedrock s3:// media URI must include both bucket and object key",
+        ));
+    };
+    let valid_bucket = (3..=63).contains(&bucket.len())
+        && bucket
+            .as_bytes()
+            .first()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && bucket
+            .as_bytes()
+            .last()
+            .is_some_and(|byte| byte.is_ascii_lowercase() || byte.is_ascii_digit())
+        && bucket.bytes().all(|byte| {
+            byte.is_ascii_lowercase() || byte.is_ascii_digit() || matches!(byte, b'.' | b'-')
+        });
+    if !valid_bucket || key.is_empty() {
+        return Err(Error::invalid_input(
+            "Bedrock s3:// media URI has an invalid bucket name or empty key",
+        ));
+    }
+    let normalized_uri = format!("s3://{rest}");
+    let mut location = json!({"uri": normalized_uri});
+    if let Some(owner) = s3_annotation.and_then(BedrockS3SourceAnnotation::bucket_owner) {
+        if owner.len() != 12 || !owner.bytes().all(|byte| byte.is_ascii_digit()) {
+            return Err(Error::invalid_input(
+                "Bedrock S3 bucket_owner must be a 12-digit AWS account ID",
+            ));
+        }
+        location["bucketOwner"] = json!(owner);
+    }
+    Ok(location)
 }
 
 fn validate_dimensions(format: &str, bytes: &[u8]) -> Result<(), Error> {

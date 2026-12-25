@@ -1,7 +1,8 @@
 //! Ollama's OpenAI-compatible Chat Completions preset.
 
 use secrecy::{ExposeSecret, SecretString};
-use siumai_transport::{EndpointError, ProviderHttpTransportSettings};
+use siumai_protocol_openai::chat_completions::ChatCompletionsDialect;
+use siumai_transport::{EndpointConfig, EndpointError, ProviderHttpTransportSettings};
 use url::Url;
 
 use crate::openai_compatible::instance_profile;
@@ -38,7 +39,9 @@ impl OllamaProvider {
 #[derive(Debug, Default)]
 pub struct OllamaProviderBuilder {
     base_url: Option<SecretString>,
+    endpoint: Option<EndpointConfig>,
     api_key: Option<SecretString>,
+    chat_dialect: Option<ChatCompletionsDialect>,
     http_transport_settings: ProviderHttpTransportSettings,
 }
 
@@ -61,12 +64,27 @@ impl OllamaProviderBuilder {
     /// Replace the default URL with a full OpenAI-compatible API base URL.
     pub fn with_base_url(mut self, base_url: impl Into<String>) -> Self {
         self.base_url = Some(SecretString::from(base_url.into()));
+        self.endpoint = None;
+        self
+    }
+
+    /// Replace the default endpoint with an explicit [`EndpointConfig`]
+    /// (for example LAN, Docker, Tailscale, or internal HTTPS Ollama gateways).
+    pub fn with_endpoint(mut self, endpoint: EndpointConfig) -> Self {
+        self.endpoint = Some(endpoint);
+        self.base_url = None;
         self
     }
 
     /// Enable bearer authentication for a server or gateway that requires it.
     pub fn with_api_key(mut self, api_key: impl Into<String>) -> Self {
         self.api_key = Some(SecretString::from(api_key.into()));
+        self
+    }
+
+    /// Override the Chat Completions compatibility dialect for this server.
+    pub fn with_chat_dialect(mut self, dialect: ChatCompletionsDialect) -> Self {
+        self.chat_dialect = Some(dialect);
         self
     }
 
@@ -78,16 +96,23 @@ impl OllamaProviderBuilder {
 
     /// Construct the configured provider without contacting Ollama.
     pub fn build(self) -> Result<OllamaProvider, PresetConfigError> {
-        let base_url = self
-            .base_url
-            .as_ref()
-            .map_or(DEFAULT_BASE_URL, ExposeSecret::expose_secret);
-        let profile = instance_profile(
-            "ollama",
-            siumai_transport::EndpointConfig::public_or_loopback(base_url)?,
-            OpenAiCompatibleApiMode::ChatCompletions,
-        )?
-        .with_tool_suppression(base_url == DEFAULT_BASE_URL);
+        let endpoint = match self.endpoint {
+            Some(endpoint) => endpoint,
+            None => {
+                let base_url = self
+                    .base_url
+                    .as_ref()
+                    .map_or(DEFAULT_BASE_URL, ExposeSecret::expose_secret);
+                EndpointConfig::public_or_loopback(base_url)?
+            }
+        };
+        let profile =
+            instance_profile("ollama", endpoint, OpenAiCompatibleApiMode::ChatCompletions)?
+                .with_tool_suppression(true);
+        let profile = match self.chat_dialect {
+            Some(dialect) => profile.with_chat_dialect(dialect),
+            None => profile,
+        };
         let credential = self
             .api_key
             .as_ref()

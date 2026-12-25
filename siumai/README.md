@@ -49,17 +49,27 @@ character, with optional pacing.
 | Family | Calls | Lazy selectors |
 |---|---|---|
 | Language | `generate_text`, `stream_text`, `generate_object`, `stream_object` | `openai`, `anthropic`, `google` / `gemini`, `vertex_gemini`, `bedrock`, `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure_openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia`, `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere` |
-| Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai::embedding`, `google::embedding` / `gemini::embedding`, `vertex_gemini::embedding`, `bedrock::embedding`, `azure_openai::embedding`, `mistral::embedding`, `alibaba::embedding`, `cohere::embedding` |
+| Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai::embedding`, `google::embedding` / `gemini::embedding`, `vertex_gemini::embedding`, `bedrock::embedding`, `azure_openai::embedding`, `mistral::embedding`, `perplexity::embedding`, `alibaba::embedding`, `cohere::embedding` |
 | Image | `generate_image` | `openai::image`, `google::image` / `gemini::image`, `vertex_gemini::image`, `bedrock::image`, `azure_openai::image`, `volcengine::image`, `xai::image`, `minimax::image` |
+| Image Edit | `edit_image` | `openai::image_edit`, `bedrock::image_edit` |
 | Speech | `generate_speech` | `openai::speech`, `google::speech` / `gemini::speech`, `azure_openai::speech`, `groq::speech`, `deepgram::speech`, `elevenlabs::speech`, `xai::speech`, `minimax::speech` |
-| Transcription | `transcribe` | `openai::transcription`, `azure_openai::transcription`, `mistral::transcription`, `groq::transcription`, `deepgram::transcription`, `elevenlabs::transcription`, `xai::transcription` |
+| Transcription | `transcribe` | `openai::transcription`, `azure_openai::transcription`, `mistral::transcription`, `groq::transcription`, `cohere::transcription`, `deepgram::transcription`, `elevenlabs::transcription`, `xai::transcription` |
 | Rerank | `rerank` | `bedrock::rerank`, `cohere::rerank` |
+| Video | `start_video`, `video_status`, `generate_video`, `wait_for_video` | `google::video` / `gemini::video`, `vertex_gemini::video`, `alibaba::video`, `volcengine::video`, `xai::video`, `minimax::video` |
 
-The calls use owned builders that implement `IntoFuture` and expose `.send()`. Set vector size
-with `.dimensions(...)` on `embed_text` or `embed_many`. Typed options passed to
-`.with_provider_option(...)` bind to the selected model when the call executes. The high-level
-language builders require `runtime`. Use `edit_image`, `start_video`, and `video_status` with
-configured models or Registry handles implementing the respective media traits.
+All eight families return owned builders that implement `IntoFuture` and expose `.send()`, and
+accept lazy selectors, configured model handles, or Registry handles. Set vector size with
+`.dimensions(...)` on `embed_text` or `embed_many` (`embed_many` automatically chunks batches
+exceeding `EmbeddingLimits::max_inputs` with optional `.max_parallel_calls(...)` and
+`.chunk_size(...)`). Typed options passed to `.with_provider_option(...)` bind to the selected
+model when the call executes. The high-level language builders require `runtime`.
+
+For low-latency WebSocket audio streaming, enable `deepgram-streaming` (Live `/v1/listen`, Flux
+`/v2/listen`, Aura `/v1/speak`) or `elevenlabs-streaming` (`stream-input` WS + HTTP `/stream`,
+Scribe Realtime) and bind `StreamingSpeechModel` (`SpeechStream`) or `StreamingTranscriptionModel`
+(`AudioChunkStream` -> `TranscriptionStream`) via `hub.streaming_speech(...)` /
+`hub.streaming_transcription(...)` or `Registry`. See the
+[streaming audio and catalog example](https://github.com/YumchaLabs/siumai/blob/main/siumai/examples/streaming_audio_and_catalog.rs).
 
 `transcribe` accepts audio bytes or a `MediaPart`. With `transport`, `audio_url` can load public
 HTTPS or `data:` URLs under bounded download rules. A concrete source MIME type for a `data:` URL
@@ -119,17 +129,26 @@ async fn main() -> Result<(), Error> {
 # Ok::<(), siumai::Error>(())
 ```
 
-`Output::object::<T>()` validates the final JSON and decodes it as `T`. `repair_once()` allows one
-extra model call without executable tools. Expose a specialist with `Agent::as_tool(name,
-description)` and send follow-up turns with `Conversation::send_with_agent`. Delegation shares
-cancellation and a model-step budget, and successful turns retain canonical tool history. See the
-[offline agent example](https://github.com/YumchaLabs/siumai/blob/main/siumai/examples/agent_delegation_and_state.rs).
+`Output::object::<T>()` validates the final JSON and decodes it as `T`, while `Output::array::<T>()`
+supports incremental typed streaming via `RunStream::element_stream()`. `repair_once()` allows one
+extra model call without executable tools, and `Output::with_repair_text(strip_markdown_code_fences)`
+runs deterministic local text repair before failing or invoking an LLM repair step. Tools can return
+multimodal `ToolOutput::parts(...)` (`ToolResultPart::text`, `::media`, `::json`). Invalid arguments
+on known local tools default to `InvalidArgumentsPolicy::Recoverable`, and `.repair_tool_call(...)`
+intercepts unknown tools or malformed arguments before fallback. Expose a specialist with
+`Agent::as_tool(name, description)` and send follow-up turns with `Conversation::send_with_agent`.
+Delegation shares cancellation and a model-step budget, and successful turns retain canonical tool
+history. See the
+[offline agent example](https://github.com/YumchaLabs/siumai/blob/main/siumai/examples/agent_delegation_and_state.rs)
+and the
+[tool repair and multimodal output example](https://github.com/YumchaLabs/siumai/blob/main/siumai/examples/tool_repair_and_multimodal_output.rs).
 
 ## Compose middleware and test offline
 
-Decorate language models with `wrap_language_model(model).layer(...)` or use
-`selector.with_middleware(...)`. Register layers from outermost to innermost. Place request
-transforms and guardrails outside `CacheMiddleware` so they run on cached calls too.
+Decorate language models with `wrap_language_model(model).layer(...)`, attach a layer to a selector
+with `selector.with_middleware(...)`, or register default middleware layers on `RegistryBuilder`.
+Register layers from outermost to innermost. Place request transforms and guardrails outside
+`CacheMiddleware` so they run on cached calls too.
 
 | Middleware | Purpose |
 |---|---|
@@ -137,12 +156,14 @@ transforms and guardrails outside `CacheMiddleware` so they run on cached calls 
 | `GuardrailMiddleware` | Run host policy before requests and at output settlement. Stream deltas are provisional until settlement. |
 | `CacheMiddleware`, `InMemoryResponseCache` | Cache eligible model responses with bounded entries and bytes. |
 | `DefaultSettingsMiddleware` | Supply default generation settings or system instructions. |
+| `AddToolInputExamplesMiddleware` | Embed bounded `ToolSpec::input_examples` into tool descriptions for dialects without native wire fields (`runtime`). |
 | `ExtractReasoningMiddleware`, `ExtractJsonMiddleware` | Separate tagged reasoning from text or extract JSON from fenced output. |
 | `SimulateStreamingMiddleware` | Project a buffered result into language stream events. |
 
 `siumai::testing` is available without a feature flag. `MockLanguageModel`, `MockEmbeddingModel`,
-`MockImageModel`, `MockSpeechModel`, `MockTranscriptionModel`, and `MockRerankModel` provide
-scripted responses and bounded call recordings. Cloned mocks share their scripts and recordings.
+`MockImageModel`, `MockSpeechModel`, `MockTranscriptionModel`, `MockRerankModel`, and
+`MockModelCatalog` provide scripted responses and bounded call recordings. Cloned mocks share their
+scripts and recordings.
 
 ```rust
 use siumai::testing::MockEmbeddingModel;
@@ -175,16 +196,21 @@ See the [middleware and SmoothStream example](https://github.com/YumchaLabs/sium
 | Anthropic `/v1/messages` | `decode_anthropic_messages_request`, `into_anthropic_messages_json_response` / `into_anthropic_messages_sse_response`, and `_with_mode(..., MessagesProjectionMode::CrossProtocol)` (`server-anthropic`) |
 | Gemini GenerateContent | `decode_gemini_generate_content_request`, `into_gemini_json_response`, `into_gemini_sse_response` (`server-gemini`) |
 
-The UI stream carries `tool-approval-request`, `tool-approval-response`, and `abort`. When the
-client submits `approval-responded` parts, `extract_ui_approval_decisions` decodes the decisions.
-The host authenticates the actor and matches each approval ID to the pending run, step, and frozen
-call before honoring it. See the [offline Axum gateway](https://github.com/YumchaLabs/siumai/blob/main/siumai/examples/anthropic_and_ui_approval_gateway.rs).
+The UI stream carries `tool-approval-request`, `tool-approval-response`, and `abort`, and masks
+internal local tool error strings by default (opt into sanitized exposure via
+`UiStreamProjectionOptions::with_send_tool_errors(true)`). When the client submits
+`approval-responded` parts, `extract_ui_approval_decisions` decodes the decisions. The host
+authenticates the actor and matches each approval ID to the pending run, step, and frozen call
+before honoring it. See the
+[offline Axum gateway](https://github.com/YumchaLabs/siumai/blob/main/siumai/examples/anthropic_and_ui_approval_gateway.rs).
 
-With `mcp`, use `McpSession::connect_stdio` for a local stdio server or
-`McpSession::connect_http(McpHttpConfig::new(...))` for Streamable HTTP with composable Bearer /
-custom auth headers, routes, endpoint policy, limits, and three-stage deadlines. Tools require host
-approval by default, validate arguments against bounded local JSON Schemas before approval, and
-retain their session via `session.discover_tools().await?.into_tool_set()`.
+With `mcp`, use `McpSession::connect_stdio` / `McpSession::connect_stdio_config(McpStdioConfig::new(...))`
+for a local stdio server or `McpSession::connect_http(McpHttpConfig::new(...))` for Streamable HTTP
+with composable Bearer / dynamic `McpHttpAuthProvider` (with 401 refresh) / custom auth headers,
+routes, endpoint policy, limits, and three-stage deadlines. Tools require host approval by default,
+validate arguments against bounded local JSON Schemas before approval, preserve `isError` messages
+and multimodal `ToolOutcome::Parts`, and retain their session via
+`session.discover_tools().await?.into_tool_set()`.
 
 ```rust,no_run
 # #[cfg(feature = "mcp")]
@@ -200,13 +226,19 @@ let tools = session.discover_tools().await?.into_tool_set();
 # }
 ```
 
-## Configure a typed hub and Registry
+## Configure a typed hub, remote catalog, and Registry
 
-`Siumai::builder()` builds configured providers synchronously. Use `openai_from_env()` for an
-environment-backed hub or `openai(api_key).configure(|builder| ...).build()` to set provider
-options explicitly. The hub returns concrete models from its family methods and exposes native
-provider methods directly. Registry resolves a host-configured `route:model` locally into the
-requested family trait object.
+`Siumai::builder()` builds configured providers synchronously and network-free. Use
+`openai_from_env()` for an environment-backed hub or `openai(api_key).configure(|builder| ...).build()`
+to set provider options explicitly. The hub returns concrete models from its family methods
+(including `streaming_speech` and `streaming_transcription`) and exposes native provider methods
+directly. When an application explicitly wants non-billable connectivity testing or paginated
+remote model discovery, pass any `RemoteModelCatalog` (or `hub.catalog()` / `hub.into_catalog()`)
+to `probe_connection(&catalog)`, `list_models(&catalog)`, or `list_models_page(&catalog)`. Registry
+resolves a host-configured `route:model` locally into the requested family trait object, supports
+default middleware layering (`with_language_middleware`, `with_embedding_middleware`,
+`with_image_middleware`), and registers streaming audio routes (`register_streaming_speech`,
+`register_streaming_transcription`).
 
 ```rust
 # #[cfg(all(feature = "ollama", feature = "registry"))]
@@ -240,7 +272,7 @@ dynamic `BedrockCredentialSource` there when a service rotates temporary STS cre
 | `runtime`, `json-schema`, `macros` | High-level language builders and agents, local JSON Schema validation, and `#[siumai::tool]`, respectively. The latter two enable `runtime`. |
 | `registry`, `transport` | Local route lookup and shared HTTP configuration, respectively. Provider features enable `transport`. |
 | Native provider features | `openai`, `anthropic`, `google`, `google-vertex-anthropic`, `google-vertex-gemini`, `aws-bedrock` |
-| OpenAI session features | `openai-realtime`, `openai-responses-websocket`. Each enables `openai`. |
+| OpenAI & Audio streaming features | `openai-realtime`, `openai-responses-websocket`, `deepgram-streaming`, `elevenlabs-streaming`. Each enables its parent provider. |
 | Compatible engines | `openai-compatible`, `anthropic-compatible` |
 | Compatible presets | `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure-openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia` |
 | Focused vendor features | `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere`, `deepgram`, `elevenlabs` |

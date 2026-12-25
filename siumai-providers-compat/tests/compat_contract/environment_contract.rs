@@ -118,6 +118,7 @@ fn environment_constructors_accept_configured_keys_and_reject_missing_keys() {
                 "https://workspace.example/compatible-mode/v1",
             )
             .env_remove("DASHSCOPE_NATIVE_BASE_URL")
+            .env_remove("ALIBABA_API_KEY")
             .env_remove("OLLAMA_BASE_URL")
             .env_remove("OLLAMA_HOST")
             .env_remove("OLLAMA_API_KEY");

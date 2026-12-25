@@ -85,13 +85,15 @@ pub use options::{
     OpenAiFunctionToolOptions, OpenAiPromptCacheMode, OpenAiPromptCacheOptions,
     OpenAiPromptCacheRetention, OpenAiPromptCacheTtl, OpenAiReasoning, OpenAiReasoningContext,
     OpenAiReasoningEffort, OpenAiReasoningMode, OpenAiReasoningSummary, OpenAiResponseInclude,
-    OpenAiResponsesOptions, OpenAiServiceTier, OpenAiTextVerbosity, OpenAiTruncation,
+    OpenAiResponsesOptions, OpenAiResponsesStreamOptions, OpenAiServiceTier, OpenAiTextVerbosity,
+    OpenAiTruncation,
 };
 pub use profile::{OpenAiLanguageCapabilities, OpenAiProfile};
 pub use provider::{OpenAiConfigError, OpenAiProvider, OpenAiProviderBuilder};
 #[cfg(feature = "openai-realtime")]
 pub use realtime::{
-    OPENAI_REALTIME_CLIENT_SECRETS_URL, OPENAI_REALTIME_MODEL,
+    OPENAI_REALTIME_CLIENT_SECRETS_URL, OPENAI_REALTIME_MODEL, OPENAI_REALTIME_TRANSCRIPTION_MODEL,
+    OPENAI_REALTIME_TRANSCRIPTION_SOURCE_URL, OPENAI_REALTIME_TRANSCRIPTION_WEBSOCKET_URL,
     OPENAI_REALTIME_TRANSLATION_CLIENT_SECRETS_URL, OPENAI_REALTIME_TRANSLATION_MODEL,
     OPENAI_REALTIME_TRANSLATION_SOURCE_URL, OPENAI_REALTIME_TRANSLATION_WEBRTC_CALLS_URL,
     OPENAI_REALTIME_TRANSLATION_WEBSOCKET_URL, OPENAI_REALTIME_WEBRTC_CALLS_URL,
@@ -101,7 +103,8 @@ pub use realtime::{
     OpenAiRealtimeClientSecretRequest, OpenAiRealtimeClientSecretResource, OpenAiRealtimeConfig,
     OpenAiRealtimeConfigError, OpenAiRealtimeEndpoint, OpenAiRealtimeEndpointKind,
     OpenAiRealtimeInbound, OpenAiRealtimeResourceError, OpenAiRealtimeRoute, OpenAiRealtimeSession,
-    OpenAiTranslationConfig, OpenAiTranslationInbound, OpenAiTranslationSession,
+    OpenAiRealtimeTranscriptionConfig, OpenAiRealtimeTranscriptionDelay, OpenAiTranslationConfig,
+    OpenAiTranslationInbound, OpenAiTranslationSession,
 };
 #[cfg(feature = "openai-realtime")]
 pub use realtime_resource::OpenAiRealtimeResource;
@@ -134,6 +137,7 @@ pub use responses_websocket::{
     OpenAiResponsesWebSocketSubmissionState, OpenAiResponsesWebSocketTurn,
     OpenAiResponsesWebSocketTurnKind,
 };
+pub use siumai_protocol_openai::responses::{ResponsesMessagePhase, SystemMessageMode};
 pub use speech::{
     GPT_4O_MINI_TTS, GPT_4O_MINI_TTS_2025_03_20, GPT_4O_MINI_TTS_2025_12_15, OpenAiSpeechModel,
     OpenAiSpeechOptions, TTS_1, TTS_1_1106, TTS_1_HD, TTS_1_HD_1106,
@@ -196,8 +200,9 @@ pub mod responses {
         OpenAiResponsesInputTokenCount, OpenAiResponsesInputTokenCountRequest,
         OpenAiResponsesMediaIntent, OpenAiResponsesModel, OpenAiResponsesOptions,
         OpenAiResponsesResource, OpenAiResponsesResponse, OpenAiResponsesRetrieveOptions,
-        OpenAiResponsesStream, OpenAiResponsesStreamFrame, OpenAiServiceTier, OpenAiTextVerbosity,
-        OpenAiToolCaller, OpenAiTruncation,
+        OpenAiResponsesStream, OpenAiResponsesStreamFrame, OpenAiResponsesStreamOptions,
+        OpenAiServiceTier, OpenAiTextVerbosity, OpenAiToolCaller, OpenAiTruncation,
+        ResponsesMessagePhase, SystemMessageMode,
     };
     pub use crate::configured::{
         OpenAiClientVideoOutput, OpenAiResponsesInput, OpenAiResponsesOutputBatch,
@@ -245,6 +250,8 @@ pub mod experimental {
     pub mod realtime {
         pub use crate::configured::{
             OPENAI_REALTIME_CLIENT_SECRETS_URL, OPENAI_REALTIME_MODEL,
+            OPENAI_REALTIME_TRANSCRIPTION_MODEL, OPENAI_REALTIME_TRANSCRIPTION_SOURCE_URL,
+            OPENAI_REALTIME_TRANSCRIPTION_WEBSOCKET_URL,
             OPENAI_REALTIME_TRANSLATION_CLIENT_SECRETS_URL, OPENAI_REALTIME_TRANSLATION_MODEL,
             OPENAI_REALTIME_TRANSLATION_SOURCE_URL, OPENAI_REALTIME_TRANSLATION_WEBRTC_CALLS_URL,
             OPENAI_REALTIME_TRANSLATION_WEBSOCKET_URL, OPENAI_REALTIME_WEBRTC_CALLS_URL,
@@ -255,6 +262,7 @@ pub mod experimental {
             OpenAiRealtimeConfig, OpenAiRealtimeConfigError, OpenAiRealtimeEndpoint,
             OpenAiRealtimeEndpointKind, OpenAiRealtimeInbound, OpenAiRealtimeResource,
             OpenAiRealtimeResourceError, OpenAiRealtimeRoute, OpenAiRealtimeSession,
+            OpenAiRealtimeTranscriptionConfig, OpenAiRealtimeTranscriptionDelay,
             OpenAiTranslationConfig, OpenAiTranslationInbound, OpenAiTranslationSession,
         };
         pub use siumai_protocol_openai::realtime::{

@@ -14,7 +14,12 @@ pub use siumai_provider_audio::elevenlabs::configured::{
     ElevenLabsSpeechModel, ElevenLabsTimestampGranularity, ElevenLabsTranscriptionFileFormat,
     ElevenLabsTranscriptionModel, ElevenLabsTranscriptionOptions,
 };
+#[cfg(feature = "elevenlabs-streaming")]
+pub use siumai_provider_audio::elevenlabs::{
+    ElevenLabsStreamingSpeechModel, ElevenLabsStreamingTranscriptionModel,
+};
 
+/// Known ElevenLabs speech synthesis and Scribe transcription model constants.
 pub mod models {
     pub use siumai_provider_audio::elevenlabs::configured::models::{
         DEFAULT, DEFAULT_VOICE, ELEVEN_FLASH_V2, ELEVEN_FLASH_V2_5, ELEVEN_MULTILINGUAL_V1,
@@ -24,6 +29,7 @@ pub mod models {
     };
 }
 
+/// Typed ElevenLabs voice, speech synthesis, and transcription options.
 pub mod options {
     pub use siumai_provider_audio::elevenlabs::configured::{
         ApplyTextNormalization, ElevenLabsNumbersFormat, ElevenLabsPronunciationDictionaryLocator,

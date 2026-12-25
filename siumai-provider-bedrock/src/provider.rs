@@ -17,14 +17,16 @@ use siumai_transport::{
 use thiserror::Error;
 
 use crate::endpoint::{
-    is_aws_bedrock_endpoint, is_aws_rerank_endpoint, official_endpoint, official_rerank_endpoint,
-    rerank_model_arn, validate_model, validate_region,
+    env_endpoint, is_aws_bedrock_endpoint, is_aws_rerank_endpoint, official_endpoint,
+    official_rerank_endpoint, rerank_model_arn, validate_model, validate_region,
 };
 use crate::http::BedrockRetryClassifier;
+use crate::models::{base_model, is_known_non_anthropic};
 use crate::profile::BedrockProfile;
 use crate::{
     BedrockCredential, BedrockCredentialError, BedrockEmbeddingDialect, BedrockEmbeddingModel,
-    BedrockImageEditModel, BedrockImageModel, BedrockLanguageModel, BedrockRerankModel,
+    BedrockImageEditModel, BedrockImageModel, BedrockLanguageModel, BedrockModelFamily,
+    BedrockRerankModel,
 };
 
 /// Configured Amazon Bedrock client. Clones share the transport and provider identity.
@@ -64,6 +66,44 @@ impl BedrockProvider {
         model: impl Into<String>,
     ) -> Result<BedrockLanguageModel, ModelLookupError> {
         self.language_model(ModelId::new(model)?)
+    }
+
+    /// Acquire a Converse and ConverseStream language model with an explicit
+    /// foundation model family hint, for example for an Application Inference
+    /// Profile ARN whose ID does not embed its target model.
+    pub fn language_with_family(
+        &self,
+        model: impl Into<String>,
+        family: BedrockModelFamily,
+    ) -> Result<BedrockLanguageModel, ModelLookupError> {
+        self.language_handle(ModelId::new(model)?, Some(family))
+    }
+
+    fn language_handle(
+        &self,
+        model: ModelId,
+        family: Option<BedrockModelFamily>,
+    ) -> Result<BedrockLanguageModel, ModelLookupError> {
+        if let Some(hint) = family {
+            let base = base_model(model.as_str());
+            let contradicts = match hint {
+                BedrockModelFamily::Anthropic => is_known_non_anthropic(base),
+                BedrockModelFamily::AmazonNova => base.starts_with("anthropic.claude-"),
+            };
+            if contradicts {
+                return Err(ModelLookupError::InvalidModelReference {
+                    source: siumai_core::Error::invalid_input(
+                        "Bedrock model family hint contradicts the foundation model ID",
+                    ),
+                });
+            }
+        }
+        let descriptor = self.descriptor(&self.0.profile.language, model, ModelFamily::Language)?;
+        Ok(BedrockLanguageModel::new(
+            self.0.transport.clone(),
+            descriptor,
+            family,
+        ))
     }
 
     /// Acquire a text embedding model using InvokeModel.
@@ -193,11 +233,7 @@ impl LanguageModelProvider for BedrockProvider {
     type Model = BedrockLanguageModel;
 
     fn language_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
-        let descriptor = self.descriptor(&self.0.profile.language, model, ModelFamily::Language)?;
-        Ok(BedrockLanguageModel::new(
-            self.0.transport.clone(),
-            descriptor,
-        ))
+        self.language_handle(model, None)
     }
 }
 
@@ -258,6 +294,8 @@ pub struct BedrockProviderBuilder {
     region: Option<String>,
     credential: Option<BedrockCredential>,
     custom_endpoint: Option<EndpointConfig>,
+    env_runtime_endpoint: Option<(EndpointConfig, bool)>,
+    env_agent_runtime_endpoint: Option<(EndpointConfig, bool)>,
     custom_replay: Option<ReplayDomain>,
     official_replay_scope: Option<ReplayDomainId>,
     settings: ProviderHttpTransportSettings,
@@ -350,7 +388,26 @@ impl BedrockProviderBuilder {
                 _ => return Err(BedrockConfigError::PartialEnvironmentCredential),
             },
         };
-        Ok(Self::new().with_region(region).with_credential(credential))
+        let runtime_url = match read("AWS_ENDPOINT_URL_BEDROCK_RUNTIME")?
+            .filter(|value| !value.trim().is_empty())
+        {
+            Some(url) => Some(url),
+            None => read("AWS_ENDPOINT_URL")?.filter(|value| !value.trim().is_empty()),
+        };
+        let agent_runtime_url = match read("AWS_ENDPOINT_URL_BEDROCK_AGENT_RUNTIME")?
+            .filter(|value| !value.trim().is_empty())
+        {
+            Some(url) => Some(url),
+            None => read("AWS_ENDPOINT_URL")?.filter(|value| !value.trim().is_empty()),
+        };
+        let mut builder = Self::new().with_region(region).with_credential(credential);
+        if let Some(url) = runtime_url {
+            builder.env_runtime_endpoint = Some(env_endpoint(&url)?);
+        }
+        if let Some(url) = agent_runtime_url {
+            builder.env_agent_runtime_endpoint = Some(env_endpoint(&url)?);
+        }
+        Ok(builder)
     }
 
     /// Validate settings and construct the shared transport without network I/O.
@@ -365,7 +422,7 @@ impl BedrockProviderBuilder {
         if region.is_none() && credential.requires_signing_region() {
             return Err(BedrockConfigError::MissingRegion);
         }
-        let (endpoint, replay) = match self.custom_endpoint {
+        let (endpoint, replay, explicit_custom) = match self.custom_endpoint {
             Some(endpoint) => {
                 let replay = self
                     .custom_replay
@@ -373,29 +430,79 @@ impl BedrockProviderBuilder {
                 if replay.audience().is_official() || self.official_replay_scope.is_some() {
                     return Err(BedrockConfigError::ReplayAudienceMismatch);
                 }
-                (endpoint, replay)
+                (endpoint, replay, true)
             }
             None => {
-                if self.custom_replay.is_some() {
-                    return Err(BedrockConfigError::ReplayAudienceMismatch);
+                if let Some((endpoint, is_official_aws)) = self.env_runtime_endpoint {
+                    if is_official_aws {
+                        if self.custom_replay.is_some() {
+                            return Err(BedrockConfigError::ReplayAudienceMismatch);
+                        }
+                        let region = region.as_deref().ok_or(BedrockConfigError::MissingRegion)?;
+                        let scope = match self.official_replay_scope {
+                            Some(scope) => scope,
+                            None => instance_replay_scope()?,
+                        };
+                        let replay = ReplayDomain::official(ReplayDomainId::new(format!(
+                            "amazon-bedrock-{region}"
+                        ))?)
+                        .with_caller_scope(scope);
+                        (endpoint, replay, false)
+                    } else {
+                        let replay = match self.custom_replay {
+                            Some(replay) => {
+                                if replay.audience().is_official()
+                                    || self.official_replay_scope.is_some()
+                                {
+                                    return Err(BedrockConfigError::ReplayAudienceMismatch);
+                                }
+                                replay
+                            }
+                            None => {
+                                if self.official_replay_scope.is_some() {
+                                    return Err(BedrockConfigError::ReplayAudienceMismatch);
+                                }
+                                ReplayDomain::custom(ReplayDomainId::new(
+                                    "amazon-bedrock-env-endpoint",
+                                )?)
+                                .with_caller_scope(instance_replay_scope()?)
+                            }
+                        };
+                        (endpoint, replay, false)
+                    }
+                } else {
+                    if self.custom_replay.is_some() {
+                        return Err(BedrockConfigError::ReplayAudienceMismatch);
+                    }
+                    let region = region.as_deref().ok_or(BedrockConfigError::MissingRegion)?;
+                    let scope = match self.official_replay_scope {
+                        Some(scope) => scope,
+                        None => instance_replay_scope()?,
+                    };
+                    let replay = ReplayDomain::official(ReplayDomainId::new(format!(
+                        "amazon-bedrock-{region}"
+                    ))?)
+                    .with_caller_scope(scope);
+                    (official_endpoint(region)?, replay, false)
                 }
-                let region = region.as_deref().ok_or(BedrockConfigError::MissingRegion)?;
-                let scope = match self.official_replay_scope {
-                    Some(scope) => scope,
-                    None => instance_replay_scope()?,
-                };
-                let replay = ReplayDomain::official(ReplayDomainId::new(format!(
-                    "amazon-bedrock-{region}"
-                ))?)
-                .with_caller_scope(scope);
-                (official_endpoint(region)?, replay)
             }
         };
         if credential.is_unauthenticated() && is_aws_bedrock_endpoint(&endpoint) {
             return Err(BedrockConfigError::OfficialEndpointRequiresAuthentication);
         }
         let sigv4 = credential.requires_signing_region();
-        let allow_rerank = if replay.audience().is_official() {
+        let env_rerank_endpoint = if explicit_custom {
+            None
+        } else {
+            self.env_agent_runtime_endpoint
+        };
+        let allow_rerank = if let Some((rerank_endpoint, is_official_aws)) = &env_rerank_endpoint {
+            if *is_official_aws || is_aws_bedrock_endpoint(rerank_endpoint) {
+                sigv4
+            } else {
+                true
+            }
+        } else if replay.audience().is_official() {
             sigv4
         } else if is_aws_bedrock_endpoint(&endpoint) {
             sigv4 && is_aws_rerank_endpoint(&endpoint)
@@ -414,6 +521,8 @@ impl BedrockProviderBuilder {
         let transport = build_transport(endpoint)?;
         let rerank_transport = if !allow_rerank {
             None
+        } else if let Some((rerank_endpoint, _)) = env_rerank_endpoint {
+            Some(build_transport(rerank_endpoint)?)
         } else if replay.audience().is_official() {
             let region = region.as_deref().ok_or(BedrockConfigError::MissingRegion)?;
             Some(build_transport(official_rerank_endpoint(region)?)?)
@@ -491,7 +600,10 @@ mod tests {
             "AWS_REGION" => Ok(None),
             "AWS_DEFAULT_REGION" => Ok(Some("cn-north-1".to_owned())),
             "AWS_BEARER_TOKEN_BEDROCK" => Ok(Some("fixture-bearer".to_owned())),
-            _ => panic!("unexpected environment read"),
+            "AWS_ENDPOINT_URL_BEDROCK_RUNTIME"
+            | "AWS_ENDPOINT_URL_BEDROCK_AGENT_RUNTIME"
+            | "AWS_ENDPOINT_URL" => Ok(None),
+            _ => panic!("unexpected environment read: {name}"),
         })
         .unwrap()
         .build()
@@ -499,6 +611,61 @@ mod tests {
         assert_eq!(
             provider.endpoint().audience().host(),
             "bedrock-runtime.cn-north-1.amazonaws.com.cn"
+        );
+    }
+
+    #[test]
+    fn environment_supports_service_and_generic_endpoint_url_fallbacks() {
+        let provider = BedrockProviderBuilder::read_environment(|name| {
+            Ok(match name {
+                "AWS_REGION" => Some("us-east-1"),
+                "AWS_ACCESS_KEY_ID" => Some("FIXTUREKEY"),
+                "AWS_SECRET_ACCESS_KEY" => Some("fixture-secret"),
+                "AWS_ENDPOINT_URL_BEDROCK_RUNTIME" => {
+                    Some("https://bedrock-runtime-fips.us-east-1.amazonaws.com")
+                }
+                "AWS_ENDPOINT_URL_BEDROCK_AGENT_RUNTIME" => {
+                    Some("https://bedrock-agent-runtime-fips.us-east-1.amazonaws.com")
+                }
+                "AWS_ENDPOINT_URL" => Some("https://fallback.example.com"),
+                _ => None,
+            }
+            .map(str::to_owned))
+        })
+        .unwrap()
+        .build()
+        .unwrap();
+        assert_eq!(
+            provider.endpoint().audience().host(),
+            "bedrock-runtime-fips.us-east-1.amazonaws.com"
+        );
+        assert_eq!(
+            provider
+                .0
+                .rerank_transport
+                .as_ref()
+                .unwrap()
+                .endpoint()
+                .audience()
+                .host(),
+            "bedrock-agent-runtime-fips.us-east-1.amazonaws.com"
+        );
+
+        let fallback = BedrockProviderBuilder::read_environment(|name| {
+            Ok(match name {
+                "AWS_REGION" => Some("us-east-1"),
+                "AWS_BEARER_TOKEN_BEDROCK" => Some("fixture-bearer"),
+                "AWS_ENDPOINT_URL" => Some("https://bedrock-gateway.example.com"),
+                _ => None,
+            }
+            .map(str::to_owned))
+        })
+        .unwrap()
+        .build()
+        .unwrap();
+        assert_eq!(
+            fallback.endpoint().audience().host(),
+            "bedrock-gateway.example.com"
         );
     }
 

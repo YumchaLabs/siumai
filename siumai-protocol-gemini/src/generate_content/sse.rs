@@ -858,8 +858,12 @@ impl UsageProjection {
         let candidates = usage_modalities(usage, "google.output_tokens_by_modality", text, audio)?;
         let output = if candidates.is_some() {
             usage.output_tokens_opt()
+        } else if let Some(text) = text {
+            Some(text)
+        } else if usage.reasoning_tokens_opt().is_none() {
+            usage.output_tokens_opt()
         } else {
-            text
+            None
         };
         Ok(Self {
             counts: [

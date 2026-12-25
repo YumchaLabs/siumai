@@ -7,6 +7,8 @@ mod options;
 mod profile;
 mod provider;
 mod speech;
+#[cfg(feature = "streaming")]
+mod streaming;
 mod transcription_metadata;
 
 pub mod providers;
@@ -20,5 +22,7 @@ pub use options::{
 pub use profile::{DeepgramProfile, DeepgramProfileError};
 pub use provider::{DeepgramConfigError, DeepgramProvider, DeepgramProviderBuilder};
 pub use speech::DeepgramSpeechModel;
+#[cfg(feature = "streaming")]
+pub use streaming::{DeepgramStreamingSpeechModel, DeepgramStreamingTranscriptionModel};
 
 pub const VERSION: &str = env!("CARGO_PKG_VERSION");

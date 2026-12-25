@@ -17,7 +17,7 @@ use super::super::chat::{
 };
 use super::tool_suppression_error;
 
-const MAX_MODELS: usize = 3;
+const MAX_MODELS: usize = 16;
 const MAX_MODEL_BYTES: usize = 2048;
 const MAX_USER_BYTES: usize = 256;
 const MAX_PROVIDER_SLUG_BYTES: usize = 256;
@@ -34,7 +34,7 @@ pub struct OpenRouterOptions {
     /// Use `middle-out` to request the context compression plugin.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub transforms: Vec<String>,
-    /// Ordered model IDs for server-side fallback, including the selected model in the three-model limit.
+    /// Ordered model IDs for server-side fallback, including the selected model in the 16-model limit.
     #[serde(skip_serializing_if = "Vec::is_empty")]
     pub models: Vec<String>,
     /// Legacy `fallback` or `sort` alias for the provider sort partition.

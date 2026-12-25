@@ -12,8 +12,8 @@ use crate::BedrockConfigError;
 use crate::models::{
     AMAZON_NOVA_CANVAS, AMAZON_RERANK_1_0, AMAZON_TITAN_IMAGE_GENERATOR_V2, CLAUDE_FABLE_5_2,
     CLAUDE_HAIKU_5_5, CLAUDE_MYTHOS_5_2, CLAUDE_OPUS_4_6, CLAUDE_OPUS_4_7, CLAUDE_OPUS_4_8,
-    CLAUDE_OPUS_5, CLAUDE_OPUS_5_5, CLAUDE_SONNET_4_6, CLAUDE_SONNET_5, CLAUDE_SONNET_5_5,
-    COHERE_RERANK_3_5,
+    CLAUDE_OPUS_5, CLAUDE_OPUS_5_5, CLAUDE_OPUS_5_6, CLAUDE_SONNET_4_6, CLAUDE_SONNET_5,
+    CLAUDE_SONNET_5_5, CLAUDE_SONNET_5_6, COHERE_RERANK_3_5,
 };
 
 /// Canonical Siumai identity for Amazon Bedrock.
@@ -134,7 +134,21 @@ impl BedrockProfile {
                 refresh_date,
                 ProtocolContractId::new("bedrock-converse-v1")?,
             );
+            let claude_5_6_evidence = VerificationEvidence::new(
+                OfficialSource::new(MODEL_SOURCE)?,
+                verification_date(24)?,
+                ProtocolContractId::new("bedrock-converse-v1")?,
+            );
             let mut models = Vec::new();
+            for model in [CLAUDE_OPUS_5_6, CLAUDE_SONNET_5_6] {
+                models.push(ModelProfile::new(
+                    ModelId::new(model)?,
+                    language_scope.clone(),
+                    [ModelOperation::Generate, ModelOperation::Stream],
+                    ModelLifecycle::Active,
+                    claude_5_6_evidence.clone(),
+                )?);
+            }
             for model in [
                 CLAUDE_OPUS_5_5,
                 CLAUDE_SONNET_5_5,

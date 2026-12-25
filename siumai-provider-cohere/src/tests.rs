@@ -1810,3 +1810,192 @@ async fn native_chat_bounds_portable_and_typed_output_schemas_before_encoding() 
     }
     assert!(server.received_requests().await.unwrap().is_empty());
 }
+
+#[tokio::test]
+async fn chat_encodes_image_bytes_tool_parts_generation_controls_and_typed_citation_priority() {
+    use siumai_core::{MediaPart, MessagePart, ToolCall, ToolResultPart};
+
+    use crate::provider_options::{CohereCitationMode, CohereCitationOptions};
+
+    let server = MockServer::start().await;
+    let model = test_provider(&server)
+        .language("command-a-03-2025")
+        .unwrap();
+
+    Mock::given(method("POST"))
+        .and(path("/v2/chat"))
+        .and(body_json(json!({
+            "model": "command-a-03-2025",
+            "stream": false,
+            "messages": [
+                {
+                    "role": "user",
+                    "content": [
+                        {"type": "text", "text": "describe"},
+                        {"type": "image_url", "image_url": {"url": "data:image/png;base64,AQID"}}
+                    ]
+                },
+                {
+                    "role": "assistant",
+                    "tool_calls": [{
+                        "id": "call-1",
+                        "type": "function",
+                        "function": {"name": "inspect", "arguments": "{}"}
+                    }]
+                },
+                {
+                    "role": "tool",
+                    "tool_call_id": "call-1",
+                    "content": [
+                        {"type": "text", "text": "found"},
+                        {"type": "document", "document": {"data": {"ok": true}}},
+                        {"type": "text", "text": "42"},
+                        {"type": "image_url", "image_url": {"url": "data:image/jpeg;base64,BAU="}}
+                    ]
+                }
+            ],
+            "k": 40,
+            "frequency_penalty": 0.4,
+            "presence_penalty": 0.6,
+            "citation_options": {"mode": "ACCURATE"},
+            "priority": 10
+        })))
+        .respond_with(chat_response(json!({
+            "id": "resp-null-args",
+            "finish_reason": "FUTURE_VENDOR_STOP",
+            "message": {
+                "role": "assistant",
+                "content": [{"type": "text", "text": "ok"}],
+                "tool_calls": [
+                    {"id": "call-empty", "type": "function", "function": {"name": "ping", "arguments": ""}},
+                    {"id": "call-null", "type": "function", "function": {"name": "pong", "arguments": "null"}},
+                    {"id": "call-absent", "type": "function", "function": {"name": "noop"}}
+                ]
+            }
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let options = CohereChatOptions::new()
+        .with_citation_options(CohereCitationOptions::new(CohereCitationMode::Accurate))
+        .with_priority(10);
+    let call = CallOptions::default()
+        .with_provider_options_for(&model, &options)
+        .unwrap();
+    let request = LanguageRequest::new(vec![
+        Message::user_parts([
+            MessagePart::text("describe"),
+            MessagePart::image_bytes("image/png", vec![1_u8, 2, 3]),
+        ])
+        .unwrap(),
+        Message::assistant_parts([ContentPart::ToolCall(
+            ToolCall::local("call-1", "inspect", json!({})).unwrap(),
+        )])
+        .unwrap(),
+        Message::tool_result(ToolResult {
+            call_id: "call-1".to_owned(),
+            name: "inspect".to_owned(),
+            outcome: ToolOutcome::parts(vec![
+                ToolResultPart::text("found"),
+                ToolResultPart::json(json!({"ok": true})),
+                ToolResultPart::json(json!(42)),
+                ToolResultPart::media(MediaPart::bytes("image/jpeg", vec![4_u8, 5])),
+            ]),
+        }),
+    ])
+    .with_top_k(40)
+    .with_frequency_penalty(0.4)
+    .with_presence_penalty(0.6);
+
+    let response = model.generate(request, call).await.unwrap();
+    assert_eq!(
+        response.termination(),
+        &LanguageTermination::Completed(LanguageCompletionReason::Other(
+            "FUTURE_VENDOR_STOP".to_owned()
+        ))
+    );
+    let calls: Vec<_> = response.tool_calls().collect();
+    assert_eq!(calls.len(), 3);
+    for call in calls {
+        assert_eq!(call.arguments(), &json!({}));
+    }
+
+    // Stream also normalizes "null" tool arguments and preserves unknown finish_reason
+    Mock::given(method("POST"))
+        .and(path("/v2/chat"))
+        .respond_with(chat_sse([
+            json!({"type": "message-start", "id": "resp-stream-other"}),
+            json!({"type": "tool-call-start", "index": 0, "delta": {"message": {"tool_calls": {
+                "id": "call-s1", "type": "function", "function": {"name": "ping", "arguments": "null"}
+            }}}}),
+            json!({"type": "tool-call-end", "index": 0}),
+            json!({"type": "message-end", "delta": {"finish_reason": "CUSTOM_DONE"}}),
+        ]))
+        .expect(1)
+        .mount(&server)
+        .await;
+    let events = model
+        .stream(
+            LanguageRequest::new(vec![Message::user("hi")]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) = events.last()
+    else {
+        panic!("expected completed stream: {events:?}");
+    };
+    assert_eq!(
+        response.termination(),
+        &LanguageTermination::Completed(LanguageCompletionReason::Other("CUSTOM_DONE".to_owned()))
+    );
+    assert_eq!(
+        response.tool_calls().next().unwrap().arguments(),
+        &json!({})
+    );
+
+    // Range & conflict validation on portable controls and priority
+    for mode in [
+        CohereCitationMode::Enabled,
+        CohereCitationMode::Disabled,
+        CohereCitationMode::Fast,
+        CohereCitationMode::Accurate,
+        CohereCitationMode::Off,
+    ] {
+        assert!(
+            CallOptions::default()
+                .with_provider_options_for(
+                    &model,
+                    &CohereChatOptions::new().with_citation_mode(mode)
+                )
+                .is_ok()
+        );
+    }
+    assert!(
+        CallOptions::default()
+            .with_provider_options_for(&model, &CohereChatOptions::new().with_priority(999))
+            .is_ok()
+    );
+    assert!(
+        CallOptions::default()
+            .with_provider_options_for(&model, &CohereChatOptions::new().with_priority(1000))
+            .is_err()
+    );
+    for invalid_req in [
+        LanguageRequest::new(vec![Message::user("hi")]).with_top_k(501),
+        LanguageRequest::new(vec![Message::user("hi")]).with_frequency_penalty(-0.1),
+        LanguageRequest::new(vec![Message::user("hi")]).with_presence_penalty(1.2),
+    ] {
+        assert_eq!(
+            model
+                .generate(invalid_req, CallOptions::default())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+}

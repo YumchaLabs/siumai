@@ -10,20 +10,25 @@ use serde_json::Value;
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(untagged)]
 pub enum UsageValue {
+    /// The provider did not report this usage dimension.
     #[default]
     Unknown,
+    /// The provider reported an explicit non-negative count (including zero).
     Known(u64),
 }
 
 impl UsageValue {
+    /// Construct a known usage count.
     pub const fn known(value: u64) -> Self {
         Self::Known(value)
     }
 
+    /// Return `true` if this count is [`Self::Unknown`].
     pub const fn is_unknown(&self) -> bool {
         matches!(self, Self::Unknown)
     }
 
+    /// Extract the known count as `Some(n)`, or `None` when unknown.
     pub const fn value(self) -> Option<u64> {
         match self {
             Self::Unknown => None,
@@ -59,19 +64,31 @@ impl From<Option<u64>> for UsageValue {
 #[derive(Clone, Default, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub struct Usage {
+    /// Total input (prompt) tokens reported by the provider.
     pub input_tokens: UsageValue,
+    /// Total output (completion) tokens reported by the provider.
     pub output_tokens: UsageValue,
+    /// Combined total tokens reported by the provider.
     pub total_tokens: UsageValue,
+    /// Output tokens spent on internal reasoning/thinking, if reported separately.
     pub reasoning_tokens: UsageValue,
+    /// Input tokens served from a provider prompt cache.
     pub cache_read_tokens: UsageValue,
+    /// Input tokens written into a provider prompt cache.
     pub cache_write_tokens: UsageValue,
+    /// Audio input tokens, if reported by multimodal models.
     pub audio_input_tokens: UsageValue,
+    /// Audio output tokens, if reported by multimodal models.
     pub audio_output_tokens: UsageValue,
+    /// Tokens spent on provider-side orchestration or hosted tool calls.
     pub orchestration_tokens: UsageValue,
+    /// Non-cached input tokens when cleanly established by the protocol codec.
     #[serde(default, skip_serializing_if = "UsageValue::is_unknown")]
     pub no_cache_input_tokens: UsageValue,
+    /// Non-reasoning text output tokens when cleanly established by the protocol codec.
     #[serde(default, skip_serializing_if = "UsageValue::is_unknown")]
     pub text_output_tokens: UsageValue,
+    /// Additional provider-specific usage metrics preserved as JSON values.
     #[serde(default, skip_serializing_if = "BTreeMap::is_empty")]
     pub provider: BTreeMap<String, Value>,
 }
@@ -134,61 +151,73 @@ impl Usage {
         self.text_output_tokens = merge(self.text_output_tokens, incoming.text_output_tokens);
     }
 
+    /// Set the reported input token count.
     pub fn with_input_tokens(mut self, value: impl Into<UsageValue>) -> Self {
         self.input_tokens = value.into();
         self
     }
 
+    /// Set the reported output token count.
     pub fn with_output_tokens(mut self, value: impl Into<UsageValue>) -> Self {
         self.output_tokens = value.into();
         self
     }
 
+    /// Set the reported total token count.
     pub fn with_total_tokens(mut self, value: impl Into<UsageValue>) -> Self {
         self.total_tokens = value.into();
         self
     }
 
+    /// Set the reported reasoning token count.
     pub fn with_reasoning_tokens(mut self, value: impl Into<UsageValue>) -> Self {
         self.reasoning_tokens = value.into();
         self
     }
 
+    /// Set the reported prompt-cache read token count.
     pub fn with_cache_read_tokens(mut self, value: impl Into<UsageValue>) -> Self {
         self.cache_read_tokens = value.into();
         self
     }
 
+    /// Set the reported prompt-cache write token count.
     pub fn with_cache_write_tokens(mut self, value: impl Into<UsageValue>) -> Self {
         self.cache_write_tokens = value.into();
         self
     }
 
+    /// Set the reported audio input token count.
     pub fn with_audio_input_tokens(mut self, value: impl Into<UsageValue>) -> Self {
         self.audio_input_tokens = value.into();
         self
     }
 
+    /// Set the reported audio output token count.
     pub fn with_audio_output_tokens(mut self, value: impl Into<UsageValue>) -> Self {
         self.audio_output_tokens = value.into();
         self
     }
 
+    /// Set the reported provider orchestration token count.
     pub fn with_orchestration_tokens(mut self, value: impl Into<UsageValue>) -> Self {
         self.orchestration_tokens = value.into();
         self
     }
 
+    /// Set the non-cached input token count.
     pub fn with_no_cache_input_tokens(mut self, value: impl Into<UsageValue>) -> Self {
         self.no_cache_input_tokens = value.into();
         self
     }
 
+    /// Set the non-reasoning text output token count.
     pub fn with_text_output_tokens(mut self, value: impl Into<UsageValue>) -> Self {
         self.text_output_tokens = value.into();
         self
     }
 
+    /// Insert a provider-specific usage entry.
     pub fn with_provider_value(mut self, key: impl Into<String>, value: impl Into<Value>) -> Self {
         self.provider.insert(key.into(), value.into());
         self
@@ -210,26 +239,32 @@ impl Usage {
         self.text_output_tokens
     }
 
+    /// Return known input tokens as `Option<u64>`.
     pub const fn input_tokens_opt(&self) -> Option<u64> {
         self.input_tokens.value()
     }
 
+    /// Return known output tokens as `Option<u64>`.
     pub const fn output_tokens_opt(&self) -> Option<u64> {
         self.output_tokens.value()
     }
 
+    /// Return known total tokens as `Option<u64>`.
     pub const fn total_tokens_opt(&self) -> Option<u64> {
         self.total_tokens.value()
     }
 
+    /// Return known reasoning tokens as `Option<u64>`.
     pub const fn reasoning_tokens_opt(&self) -> Option<u64> {
         self.reasoning_tokens.value()
     }
 
+    /// Return known cache-read tokens as `Option<u64>`.
     pub const fn cache_read_tokens_opt(&self) -> Option<u64> {
         self.cache_read_tokens.value()
     }
 
+    /// Return known cache-write tokens as `Option<u64>`.
     pub const fn cache_write_tokens_opt(&self) -> Option<u64> {
         self.cache_write_tokens.value()
     }

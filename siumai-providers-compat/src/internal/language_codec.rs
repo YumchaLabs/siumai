@@ -2,9 +2,20 @@
 
 use std::collections::BTreeMap;
 
-use serde_json::Value;
+use serde_json::{Map, Value};
 use siumai_core::{Error, ErrorKind, LanguageRequest, ProviderOptionError};
-use siumai_protocol_openai::chat_completions::ChatCompletionsDialect;
+use siumai_protocol_openai::chat_completions::{
+    ChatCompletionsDialect, is_protected_option_field as is_chat_protected_field,
+};
+#[cfg(any(
+    feature = "alibaba",
+    feature = "deepseek",
+    feature = "groq",
+    feature = "minimax",
+    feature = "volcengine",
+    feature = "xai",
+))]
+use siumai_protocol_openai::responses::is_protected_option_field as is_responses_protected_field;
 use siumai_transport::RequestHeaders;
 
 use crate::openai_compatible::extension::v1::PreparedChatCall;
@@ -77,6 +88,105 @@ pub(crate) fn rejected(path: impl Into<String>, reason: impl Into<String>) -> Pr
         path: path.into(),
         reason: reason.into(),
     }
+}
+
+pub(crate) fn apply_raw_chat_body_overlay(
+    body: &mut Value,
+    raw: Option<&Map<String, Value>>,
+    extra_blocked: &[&str],
+) -> Result<(), ProviderOptionError> {
+    apply_raw_body_overlay_inner(body, raw, is_chat_protected_field, extra_blocked, true)
+}
+
+#[cfg(any(
+    feature = "alibaba",
+    feature = "deepseek",
+    feature = "groq",
+    feature = "minimax",
+    feature = "volcengine",
+    feature = "xai",
+))]
+pub(crate) fn apply_raw_responses_body_overlay(
+    body: &mut Value,
+    raw: Option<&Map<String, Value>>,
+    extra_blocked: &[&str],
+) -> Result<(), ProviderOptionError> {
+    apply_raw_body_overlay_inner(
+        body,
+        raw,
+        is_responses_protected_field,
+        extra_blocked,
+        false,
+    )
+}
+
+fn apply_raw_body_overlay_inner(
+    body: &mut Value,
+    raw: Option<&Map<String, Value>>,
+    is_protocol_protected: fn(&str) -> bool,
+    extra_blocked: &[&str],
+    is_chat: bool,
+) -> Result<(), ProviderOptionError> {
+    let Some(raw) = raw else {
+        return Ok(());
+    };
+    for key in raw.keys() {
+        let normalized: String = key
+            .chars()
+            .filter(char::is_ascii_alphanumeric)
+            .map(|character| character.to_ascii_lowercase())
+            .collect();
+        let canonical = if is_chat {
+            matches!(
+                normalized.as_str(),
+                "model" | "messages" | "stream" | "streamoptions"
+            ) || (matches!(normalized.as_str(), "topk" | "reasoningeffort")
+                && body.get(key).is_some())
+        } else {
+            matches!(
+                normalized.as_str(),
+                "model" | "input" | "stream" | "streamoptions"
+            )
+        };
+        if is_protocol_protected(key)
+            || canonical
+            || extra_blocked.contains(&key.as_str())
+            || matches!(
+                normalized.as_str(),
+                "apikey"
+                    | "authorization"
+                    | "auth"
+                    | "accesstoken"
+                    | "bearer"
+                    | "bearertoken"
+                    | "token"
+                    | "xapikey"
+                    | "credential"
+                    | "credentials"
+                    | "secret"
+                    | "secretkey"
+                    | "headers"
+                    | "defaultheaders"
+                    | "extraheaders"
+                    | "endpoint"
+                    | "baseurl"
+                    | "baseuri"
+                    | "url"
+                    | "uri"
+                    | "host"
+                    | "proxy"
+            )
+        {
+            return Err(rejected(
+                key.clone(),
+                "raw provider options contain a protected or unsupported request field",
+            ));
+        }
+    }
+    body.as_object_mut()
+        .ok_or_else(|| rejected("$", "the encoded request must be a JSON object"))?
+        .extend(raw.clone());
+    Ok(())
 }
 
 #[cfg(any(

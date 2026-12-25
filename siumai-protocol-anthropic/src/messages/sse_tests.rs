@@ -1188,7 +1188,6 @@ fn both_modes_reject_native_anthropic_blocks_and_unsupported_media() {
         native(json!({"type":"thinking","thinking":"","signature":"PRIVATE_SIGNATURE"})),
         native(json!({"type":"redacted_thinking","data":"PRIVATE_SEALED"})),
         native(json!({"type":"server_tool_use","input":{"value":"PRIVATE_INPUT"}})),
-        ContentPart::image_url("image/png", "https://example.test/PRIVATE_IMAGE"),
     ] {
         for mode in [
             MessagesProjectionMode::Strict,
@@ -1216,6 +1215,26 @@ fn both_modes_reject_native_anthropic_blocks_and_unsupported_media() {
             assert!(!encoder.terminal_seen());
         }
     }
+    let media_part = ContentPart::image_url("image/png", "https://example.test/PRIVATE_IMAGE");
+    let media_response = response(vec![ContentPart::text("Visible"), media_part], stop());
+    let strict_err = encode_messages_response_with_mode(
+        &media_response,
+        &model(),
+        MessagesProjectionMode::Strict,
+    )
+    .unwrap_err();
+    assert_eq!(strict_err.kind(), ErrorKind::Unsupported);
+    assert!(!format!("{strict_err:?} {strict_err}").contains("PRIVATE_"));
+    let cross_json = encode_messages_response_with_mode(
+        &media_response,
+        &model(),
+        MessagesProjectionMode::CrossProtocol,
+    )
+    .unwrap();
+    assert_eq!(
+        cross_json["content"],
+        json!([{"type": "text", "text": "Visible"}])
+    );
 }
 
 #[test]
@@ -1504,14 +1523,10 @@ fn stale_usage_and_terminal_counts_cannot_regress_cumulative_dimensions() {
 }
 
 #[test]
-fn json_and_sse_reject_usage_that_would_invent_token_scope_or_drop_iterations() {
-    let iteration_evidence = json!({
-        "iterations": [{"type":"compaction", "input_tokens":2, "output_tokens":1}]
-    });
+fn json_and_sse_reject_usage_that_would_invent_token_scope_and_tolerate_iterations() {
     for usage in [
         usage().with_input_tokens(UsageValue::Unknown),
         usage().with_text_output_tokens(UsageValue::Unknown),
-        usage().with_provider_value(super::PROTOCOL_ID, iteration_evidence),
     ] {
         let terminal = LanguageResponse::new(stop(), vec![], usage)
             .unwrap()
@@ -1537,6 +1552,25 @@ fn json_and_sse_reject_usage_that_would_invent_token_scope_or_drop_iterations() 
             encoder.encode(&complete(terminal)).unwrap_err().kind(),
             ErrorKind::ProtocolViolation,
         );
+    }
+
+    let iteration_evidence = json!({
+        "iterations": [{"type":"compaction", "input_tokens":2, "output_tokens":1}]
+    });
+    for namespace in [super::PROTOCOL_ID, "anthropic"] {
+        let terminal = LanguageResponse::new(
+            stop(),
+            vec![ContentPart::text("ok")],
+            usage().with_provider_value(namespace, iteration_evidence.clone()),
+        )
+        .unwrap()
+        .with_id("msg_fixture")
+        .with_model(model());
+        assert!(encode_messages_response(&terminal, &model()).is_ok());
+        let mut encoder = MessagesSseEncoder::with_mode(MessagesProjectionMode::CrossProtocol);
+        encoder.encode(&start()).unwrap();
+        let frames = encoder.encode(&complete(terminal)).unwrap();
+        assert!(!frames.is_empty());
     }
 }
 
@@ -1684,4 +1718,84 @@ fn stop_sequence_uses_only_validated_anthropic_metadata() {
             kind
         );
     }
+}
+
+#[test]
+fn cross_protocol_streams_immediately_past_8192_deltas_and_skips_citations() {
+    use siumai_core::Citation;
+
+    let mut encoder = MessagesSseEncoder::with_mode(MessagesProjectionMode::CrossProtocol);
+    assert!(encoder.encode(&start()).unwrap().is_empty());
+
+    // First content block emits message_start immediately with placeholder usage.
+    let first = encoder
+        .encode(&LanguageStreamEvent::TextStart { id: "t0".into() })
+        .unwrap();
+    assert_eq!(first.len(), 2);
+    let start_payload = frame_data(&first[0]);
+    assert_eq!(start_payload["type"], "message_start");
+    assert_eq!(start_payload["message"]["usage"]["input_tokens"], 0);
+    assert_eq!(start_payload["message"]["usage"]["output_tokens"], 0);
+
+    let mut all_frames = first;
+    // Stream >8,192 deltas without any interim Usage event (like OpenAI/Gemini).
+    for _ in 0..8_300 {
+        let frames = encoder
+            .encode(&LanguageStreamEvent::TextDelta {
+                id: "t0".into(),
+                delta: "a".into(),
+            })
+            .unwrap();
+        assert_eq!(frames.len(), 1);
+        all_frames.extend(frames);
+    }
+    let citation = Citation {
+        source_id: "src-1".into(),
+        title: Some("Example".into()),
+        url: Some("https://example.test".into()),
+        start: None,
+        end: None,
+        provider: std::collections::BTreeMap::new(),
+    };
+    assert!(
+        encoder
+            .encode(&LanguageStreamEvent::Citation(citation.clone()))
+            .unwrap()
+            .is_empty()
+    );
+    all_frames.extend(
+        encoder
+            .encode(&LanguageStreamEvent::TextEnd { id: "t0".into() })
+            .unwrap(),
+    );
+    let terminal_response = LanguageResponse::new(
+        stop(),
+        vec![
+            ContentPart::text("a".repeat(8_300)),
+            ContentPart::Citation(citation),
+        ],
+        Usage::default()
+            .with_input_tokens(42)
+            .with_no_cache_input_tokens(42)
+            .with_output_tokens(120),
+    )
+    .unwrap()
+    .with_id("msg_fixture")
+    .with_model(model());
+    let tail = encoder.encode(&complete(terminal_response)).unwrap();
+    let delta_frame = frame_data(&tail[tail.len() - 2]);
+    assert_eq!(delta_frame["type"], "message_delta");
+    assert_eq!(delta_frame["usage"]["input_tokens"], 42);
+    assert_eq!(delta_frame["usage"]["output_tokens"], 120);
+    all_frames.extend(tail);
+
+    let StreamTerminal::Completed { response } = decode_frames(&all_frames) else {
+        panic!("expected completed cross-protocol stream");
+    };
+    assert_eq!(
+        response.output_text().as_deref(),
+        Some("a".repeat(8_300).as_str())
+    );
+    assert_eq!(response.usage().input_tokens_opt(), Some(42));
+    assert_eq!(response.usage().output_tokens_opt(), Some(120));
 }

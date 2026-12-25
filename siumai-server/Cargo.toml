@@ -12,6 +12,10 @@ readme = "../README.md"
 keywords = ["llm", "ai", "server", "axum", "sse"]
 categories = ["api-bindings", "web-programming"]
 
+[package.metadata.docs.rs]
+all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
+
 [dependencies]
 async-stream = { workspace = true, optional = true }
 axum = { workspace = true, optional = true }

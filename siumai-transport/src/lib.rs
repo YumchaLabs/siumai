@@ -1,8 +1,30 @@
-//! Provider transport with bounded I/O, explicit replay proof, and endpoint isolation.
+//! Bounded, replay-safe HTTP and WebSocket transport for Siumai providers.
 //!
-//! This crate owns transport mechanics. Protocol crates own wire codecs and
-//! provider crates own authentication, model policy, and provider-specific
-//! error interpretation.
+//! `siumai-transport` owns network execution mechanics while keeping protocol codecs in
+//! `siumai-protocol-*` crates and credentials, endpoints, and wire error interpretation in
+//! provider crates.
+//!
+//! # Key Capabilities
+//!
+//! - **Endpoint isolation & validation**: [`EndpointConfig`], [`EndpointPolicy`],
+//!   [`OfficialOrigin`], and [`LocalNetworkGrant`] enforce scheme, host, proxy, redirect, and
+//!   credential-audience boundaries before any request leaves the process.
+//! - **Replay-safe retries**: [`ProviderTransport`] pairs [`RetryPolicy`], explicit
+//!   [`ReplaySafety`] proofs, optional [`IdempotencyHeader`] keys, and [`retry_after_from_headers`]
+//!   parsing so non-idempotent or already-committed calls are never blindly replayed.
+//! - **Bounded I/O & framing**: [`TransportLimits`] bounds response bodies, error excerpts,
+//!   headers, and SSE frames ([`framing`]); [`ResourceDownloader`] applies the same destination and
+//!   size guards to media downloads.
+//! - **Credential hygiene**: [`AuthApplier`], [`RequestHeaders`], and sensitive header helpers
+//!   prevent secrets from leaking into `Debug`, logs, or redirected origins.
+//! - **Proxies & TLS**: [`HttpTransportRoute`], [`ProxyEndpoint`], [`ProviderHttpTransportSettings`],
+//!   and [`HttpClientTlsConfig`] expose explicit route and TLS configuration.
+//!
+//! # Optional Features
+//!
+//! - `websocket` — enables bounded WebSocket transport (`WebSocketTransport`,
+//!   `WebSocketEndpoint`, and `WebSocketConnection`) used by streaming audio and Realtime/Responses
+//!   WebSocket providers.
 #![deny(unsafe_code)]
 
 mod auth;

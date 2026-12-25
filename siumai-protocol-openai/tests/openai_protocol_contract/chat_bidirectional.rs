@@ -73,7 +73,6 @@ fn chat_search_response_decodes_nested_url_citations() {
     for (field, value) in [
         ("url", json!("javascript:private-url")),
         ("start_index", json!(-1)),
-        ("end_index", json!(11)),
     ] {
         let mut response: Value = serde_json::from_slice(bytes).unwrap();
         response["choices"][0]["message"]["annotations"][0]["url_citation"][field] = value;
@@ -87,6 +86,22 @@ fn chat_search_response_decodes_nested_url_citations() {
         assert_eq!(error.kind(), ErrorKind::Protocol);
         assert!(!error.to_string().contains("private-url"));
     }
+
+    let mut out_of_bounds: Value = serde_json::from_slice(bytes).unwrap();
+    out_of_bounds["choices"][0]["message"]["annotations"][0]["url_citation"]["end_index"] =
+        json!(11);
+    let sanitized = decode_response(
+        &scope(),
+        &model(),
+        &serde_json::to_vec(&out_of_bounds).unwrap(),
+        &dialect,
+    )
+    .unwrap();
+    let [ContentPart::Text { .. }, ContentPart::Citation(citation)] = sanitized.content() else {
+        panic!("expected a text part and a sanitized citation");
+    };
+    assert_eq!(citation.url(), Some("https://example.com/cafes"));
+    assert_eq!((citation.start, citation.end), (None, None));
 }
 
 fn chat_search_frames() -> impl Iterator<Item = &'static str> {
@@ -127,17 +142,26 @@ fn chat_search_stream_decodes_nested_url_citations_and_preserves_them_in_the_ter
 }
 
 #[test]
-fn chat_search_stream_rejects_citations_outside_the_final_text_and_bounds_buffers() {
+fn chat_search_stream_sanitizes_out_of_bounds_citations_and_bounds_buffers() {
     let mut stream =
         ChatCompletionsStreamDecoder::new(scope(), model(), ChatCompletionsDialect::generic());
-    let mut invalid: Value = serde_json::from_str(chat_search_frames().next().unwrap()).unwrap();
-    invalid["choices"][0]["delta"]["annotations"][0]["url_citation"]["end_index"] = json!(11);
-    stream.decode(&invalid.to_string()).unwrap();
+    let mut out_of_bounds: Value =
+        serde_json::from_str(chat_search_frames().next().unwrap()).unwrap();
+    out_of_bounds["choices"][0]["delta"]["annotations"][0]["url_citation"]["end_index"] = json!(11);
+    stream.decode(&out_of_bounds.to_string()).unwrap();
     stream.decode(chat_search_frames().nth(1).unwrap()).unwrap();
-    assert_eq!(
-        stream.decode("[DONE]").unwrap_err().kind(),
-        ErrorKind::Protocol
-    );
+    let terminal = stream.decode("[DONE]").unwrap();
+    let citation = terminal.iter().find_map(|event| match event {
+        LanguageStreamEvent::Citation(citation) => Some(citation),
+        _ => None,
+    });
+    assert!(matches!(
+        citation,
+        Some(citation)
+            if citation.url() == Some("https://example.com/cafes")
+                && citation.start.is_none()
+                && citation.end.is_none()
+    ));
 
     let mut stream =
         ChatCompletionsStreamDecoder::new(scope(), model(), ChatCompletionsDialect::generic());

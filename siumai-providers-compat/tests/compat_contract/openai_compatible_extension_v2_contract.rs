@@ -347,14 +347,14 @@ async fn cancelled_parent_fails_stream_setup_before_network_submission() {
 async fn non_success_response_is_classified_bounded_and_redacted() {
     let server = MockServer::start().await;
     let body = format!(
-        "{{\"error\":{{\"code\":\"rate_limit_exceeded\",\"type\":\"rate_limit_error\",\"param\":\"input\"}},\"secret\":\"{}\"}}",
+        "{{\"error\":{{\"code\":\"server_error\",\"type\":\"server_error\",\"param\":\"input\"}},\"secret\":\"{}\"}}",
         "body-secret-canary".repeat(8_000),
     );
     Mock::given(method("POST"))
         .and(path("/v1/rejected"))
         .and(|request: &wiremock::Request| request.url.query().is_none())
         .respond_with(
-            ResponseTemplate::new(429)
+            ResponseTemplate::new(500)
                 .insert_header("x-private-canary", "header-secret-canary")
                 .set_body_bytes(body),
         )
@@ -370,8 +370,8 @@ async fn non_success_response_is_classified_bounded_and_redacted() {
     .await
     .unwrap_err();
 
-    assert_eq!(error.kind(), ErrorKind::RateLimited);
-    assert_eq!(error.diagnostics().unwrap().status(), Some(429));
+    assert_eq!(error.kind(), ErrorKind::Unavailable);
+    assert_eq!(error.diagnostics().unwrap().status(), Some(500));
     assert!(error.diagnostics().unwrap().body_truncated());
     let debug = format!("{error:?}");
     let display = error.to_string();
@@ -396,7 +396,7 @@ async fn stream_rejection_is_bounded_and_decoder_is_not_started() {
         .and(path("/v1/rejected-stream"))
         .and(|request: &wiremock::Request| request.url.query().is_none())
         .respond_with(
-            ResponseTemplate::new(503)
+            ResponseTemplate::new(502)
                 .insert_header("x-private-canary", "stream-header-secret-canary")
                 .insert_header("transfer-encoding", "chunked")
                 .set_body_bytes(body),

@@ -173,7 +173,7 @@ pub trait OpenAiSkillsProviderExt {
 
 impl OpenAiSkillsProviderExt for OpenAiProvider {
     fn skills(&self) -> OpenAiSkills {
-        OpenAiSkills::new(self.runtime.clone())
+        OpenAiProvider::skills(self)
     }
 }
 

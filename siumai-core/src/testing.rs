@@ -270,6 +270,7 @@ impl MockLanguageModel {
         self
     }
 
+    /// Control whether this mock advertises [`LanguageModel::supports_tool_suppression`].
     pub fn with_tool_suppression(mut self, enabled: bool) -> Self {
         self.supports_tool_suppression = enabled;
         self
@@ -281,6 +282,7 @@ impl MockLanguageModel {
         self
     }
 
+    /// Script a completed turn returning plain assistant `text`.
     pub fn with_text(self, text: impl Into<String>) -> Self {
         self.with_completion(
             vec![ContentPart::text(text)],
@@ -288,12 +290,14 @@ impl MockLanguageModel {
         )
     }
 
+    /// Script a completed turn whose streaming deltas follow the explicit `chunks` sequence.
     pub fn with_chunks(self, chunks: impl IntoIterator<Item = impl Into<String>>) -> Self {
         self.with_turn(LanguageTurn::Chunks(
             chunks.into_iter().map(Into::into).collect(),
         ))
     }
 
+    /// Script a completed turn emitting both reasoning text and final assistant text.
     pub fn with_reasoning(self, reasoning: impl Into<String>, text: impl Into<String>) -> Self {
         self.with_completion(
             vec![
@@ -321,6 +325,7 @@ impl MockLanguageModel {
         self
     }
 
+    /// Append a local tool call with an explicit caller-supplied call `id`.
     pub fn with_tool_call_id(
         self,
         id: impl Into<String>,
@@ -330,6 +335,7 @@ impl MockLanguageModel {
         self.with_turn(local_tool_turn(id, name, args))
     }
 
+    /// Script a turn emitting multiple explicit [`ToolCall`] entries.
     pub fn with_tool_calls(self, calls: Vec<ToolCall>) -> Self {
         self.with_completion(
             calls.into_iter().map(ContentPart::ToolCall).collect(),
@@ -337,10 +343,12 @@ impl MockLanguageModel {
         )
     }
 
+    /// Script a completed turn returning serialized JSON text for structured-output tests.
     pub fn with_json(self, value: Value) -> Self {
         self.with_text(value.to_string())
     }
 
+    /// Script a refusal turn with an optional refusal reason.
     pub fn with_refusal(self, reason: Option<String>) -> Self {
         self.with_completion(
             vec![ContentPart::Refusal { reason }],
@@ -348,6 +356,7 @@ impl MockLanguageModel {
         )
     }
 
+    /// Script an explicit pre-built [`LanguageResponse`].
     pub fn with_response(self, response: LanguageResponse) -> Self {
         self.with_turn(LanguageTurn::Response(Box::new(response)))
     }
@@ -358,6 +367,7 @@ impl MockLanguageModel {
         self.with_turn(LanguageTurn::StreamEvents(events))
     }
 
+    /// Script an immediate outer call error before stream establishment.
     pub fn with_error(self, error: Error) -> Self {
         self.with_turn(LanguageTurn::Error(error))
     }
@@ -409,6 +419,7 @@ impl MockLanguageModel {
         })
     }
 
+    /// Return the total number of calls received across all clones of this mock.
     pub fn call_count(&self) -> usize {
         lock(&self.script).steps.call_count
     }
@@ -419,6 +430,7 @@ impl MockLanguageModel {
         self
     }
 
+    /// Return all retained [`RecordedCall`] snapshots in invocation order.
     pub fn recorded_calls(&self) -> Vec<RecordedCall> {
         lock(&self.script)
             .steps
@@ -427,6 +439,7 @@ impl MockLanguageModel {
             .collect()
     }
 
+    /// Return all retained [`LanguageRequest`] payloads in invocation order.
     pub fn recorded_requests(&self) -> Vec<LanguageRequest> {
         lock(&self.script)
             .steps
@@ -435,6 +448,7 @@ impl MockLanguageModel {
             .collect()
     }
 
+    /// Return all retained [`CallOptions`] values in invocation order.
     pub fn recorded_options(&self) -> Vec<CallOptions> {
         lock(&self.script)
             .steps
@@ -443,6 +457,7 @@ impl MockLanguageModel {
             .collect()
     }
 
+    /// Return the most recently recorded [`LanguageRequest`], if any.
     pub fn last_request(&self) -> Option<LanguageRequest> {
         lock(&self.script)
             .steps
@@ -451,6 +466,7 @@ impl MockLanguageModel {
             .map(|((call, _), _)| call.request.clone())
     }
 
+    /// Return the recorded `tools_disabled` flag for each retained invocation.
     pub fn recorded_tools_disabled(&self) -> Vec<bool> {
         lock(&self.script)
             .steps
@@ -459,6 +475,7 @@ impl MockLanguageModel {
             .collect()
     }
 
+    /// Return the number of scripted turns still queued on this mock.
     pub fn remaining_turns(&self) -> usize {
         lock(&self.script).steps.turns.len()
     }
@@ -705,35 +722,42 @@ macro_rules! mock_family {
         }
 
         impl $model {
+            /// Create a new empty scripted mock model.
             pub fn new() -> Self {
                 Self::default()
             }
 
+            /// Override the model descriptor reported by [`Model::descriptor`].
             pub fn with_descriptor(mut self, descriptor: ModelDescriptor) -> Self {
                 self.descriptor = Arc::new(descriptor);
                 self
             }
 
+            /// Attach an explicit Registry route identity reported by [`Model::route_id`].
             pub fn with_route_id(mut self, route_id: RouteId) -> Self {
                 self.route_id = Some(route_id);
                 self
             }
 
+            /// Queue one scripted success response.
             pub fn with_response(self, response: $response) -> Self {
                 lock(&self.script).turns.push_back(Ok(response));
                 self
             }
 
+            /// Queue one scripted error response.
             pub fn with_error(self, error: Error) -> Self {
                 lock(&self.script).turns.push_back(Err(error));
                 self
             }
 
+            /// Override the published limits enforced by this mock model.
             pub fn with_limits(mut self, limits: $limits) -> Self {
                 self.limits = limits;
                 self
             }
 
+            /// Return the total number of calls received across all clones of this mock.
             pub fn call_count(&self) -> usize {
                 lock(&self.script).call_count
             }
@@ -744,6 +768,7 @@ macro_rules! mock_family {
                 self
             }
 
+            /// Return all retained requests recorded in invocation order.
             pub fn recorded_requests(&self) -> Vec<$request> {
                 lock(&self.script).recorded_calls().cloned().collect()
             }
@@ -868,10 +893,12 @@ mock_family!(
 );
 
 impl MockEmbeddingModel {
+    /// Queue a response containing a single embedding vector.
     pub fn with_embedding(self, embedding: Vec<f32>) -> Self {
         self.with_embeddings(vec![embedding])
     }
 
+    /// Queue a response containing a batch of embedding vectors.
     pub fn with_embeddings(self, embeddings: Vec<Vec<f32>>) -> Self {
         self.with_response(EmbeddingResponse {
             embeddings,
@@ -884,6 +911,7 @@ impl MockEmbeddingModel {
 }
 
 impl MockImageModel {
+    /// Queue a response containing one inline image artifact.
     pub fn with_image_bytes(self, media_type: impl Into<String>, bytes: impl Into<Bytes>) -> Self {
         self.with_response(ImageResponse {
             images: vec![ImageArtifact {
@@ -900,6 +928,7 @@ impl MockImageModel {
 }
 
 impl MockSpeechModel {
+    /// Queue a response containing inline synthesized audio bytes.
     pub fn with_audio_bytes(self, media_type: impl Into<String>, bytes: impl Into<Bytes>) -> Self {
         self.with_response(SpeechResponse {
             media_type: media_type.into(),
@@ -915,6 +944,7 @@ impl MockSpeechModel {
 }
 
 impl MockTranscriptionModel {
+    /// Queue a transcription response returning plain `text`.
     pub fn with_text(self, text: impl Into<String>) -> Self {
         self.with_response(TranscriptionResponse {
             text: text.into(),
@@ -931,6 +961,7 @@ impl MockTranscriptionModel {
 }
 
 impl MockRerankModel {
+    /// Queue a rerank response returning `results`.
     pub fn with_results(self, results: Vec<RerankResult>) -> Self {
         self.with_response(RerankResponse {
             results,

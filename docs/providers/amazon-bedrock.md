@@ -7,12 +7,15 @@ for explicit configuration. The provider ID is `amazon-bedrock` on platform `aws
 a provider and binding model handles are network-free. Choose the region and model ID or
 inference profile for your AWS deployment.
 
-## Authentication
+## Authentication and endpoint overrides
 
 Set `AWS_REGION` or its fallback `AWS_DEFAULT_REGION`. A nonempty `AWS_BEARER_TOKEN_BEDROCK`
 selects Bearer API key authentication. Otherwise set `AWS_ACCESS_KEY_ID` and
 `AWS_SECRET_ACCESS_KEY` for SigV4, with `AWS_SESSION_TOKEN` for a temporary session.
 Explicit configuration uses `BedrockCredential::api_key` or `BedrockCredential::sigv4`.
+`BedrockProvider::from_env()` also honors `AWS_ENDPOINT_URL_BEDROCK_RUNTIME`,
+`AWS_ENDPOINT_URL_BEDROCK_AGENT_RUNTIME`, and the generic `AWS_ENDPOINT_URL` fallback (for
+example, FIPS endpoints or local/VPC gateways).
 [Bedrock API keys](https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html) ·
 [AWS SigV4](https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html)
 
@@ -31,24 +34,43 @@ and response mapping, EventStream framing, and Rerank page boundaries.
 
 | Family | Protocol / API mode | Siumai scope | Verified | AWS evidence |
 |---|---|---|---|---|
-| Language | `bedrock-converse` / `converse` | `Converse` for buffered output and `ConverseStream` for streaming. `BedrockCachePoint` annotates a message, content block, or tool with a cache checkpoint and `BedrockCacheTtl` exposes 5-minute and 1-hour TTLs. | 2026-12-06 | [Converse API](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html), [prompt caching](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html) |
+| Language | `bedrock-converse` / `converse` | `Converse` for buffered output and `ConverseStream` for streaming, with inline and `s3://` image/video/document inputs (`BedrockS3SourceAnnotation`), auto-deduplicated document names, `ToolSpec::strict`, multimodal `ToolOutcome::Parts`, `BedrockCachePoint` checkpoints (`BedrockCacheTtl` 5m / 1h), and `BedrockConverseOptions`. | 2026-12-06 | [Converse API](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html), [prompt caching](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html) |
 | Embedding | `bedrock-invoke` / `invoke` | Text embeddings via `InvokeModel`. Titan Text Embeddings v1/v2 take one text per call. Cohere Embed v3/v4 accept batches of text. | 2026-12-06 | [Model parameters](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters.html), [Titan Text Embeddings](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-embed-text.html), [Cohere Embed v3](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v3.html), [Cohere Embed v4](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v4.html) |
 | Image | `bedrock-invoke` / `invoke` | Historical `TEXT_IMAGE` codec with PNG output and `BedrockImageOptions`. Live use requires a deployment that accepts this request shape. | 2026-12-06 | [InvokeModel](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html), [Titan Image request format](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-image.html) |
-| Image Edit | `bedrock-invoke` / `invoke` | Inpainting and outpainting via `InvokeModel` (`bedrock::image_edit`). | 2026-12-07 | [InvokeModel](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html) |
+| Image Edit | `bedrock-invoke` / `invoke` | Inpainting and outpainting via `InvokeModel` (`bedrock::image_edit`). | 2026-12-10 | [InvokeModel](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html) |
 | Rerank | `bedrock-agent-runtime-rerank` / `rerank` | `POST /rerank` on the regional `bedrock-agent-runtime` endpoint. Ranks inline text candidates against a text query. | 2026-12-07 | [Rerank API](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_agent-runtime_Rerank.html), [Rerank models](https://docs.aws.amazon.com/bedrock/latest/userguide/rerank-supported.html) |
 
 ## Claude and Nova on Converse
 
-`BedrockConverseOptions::with_adaptive_thinking` encodes Claude adaptive thinking and optional
-`output_config.effort`. `anthropic_beta` sets `additionalModelRequestFields.anthropic_beta` for
-explicit Claude beta opt-ins. `nova_top_k` sends values from 0 through 128 for supported Nova v1
-understanding models. `with_service_tier` and `with_performance_latency` set the corresponding
-Converse request fields. `BedrockDocumentCitations::enabled()` opts a document part into Bedrock
-citations (encoding `text/plain` documents via `source.text`). Non-replayable assistant
-`ProviderOpaque` parts produce a sanitized warning instead of failing silently, and
-`schema_enforcement_failed` stop reasons are mapped to `Incomplete` without releasing unvalidated
-tool calls. The Claude-on-Bedrock hints checked on 2026-12-24 include `anthropic.claude-opus-5-6`,
-`anthropic.claude-sonnet-5-6`, `anthropic.claude-fable-5-2`, and `anthropic.claude-mythos-5-2`.
+- **Reasoning and display controls**: `BedrockConverseOptions::with_adaptive_thinking` encodes
+  Claude adaptive thinking and optional `output_config.effort` (`BedrockReasoningEffort::{Low,
+  Medium, High, XHigh, Max}`). `with_between_tools_thinking()` selects
+  `BedrockReasoningConfig::BetweenTools` (disabling up-front thinking while preserving thinking
+  between tool calls), and `with_thinking_display` selects `BedrockThinkingDisplay::{Summarized,
+  Omitted}`. `anthropic_beta` sets `additionalModelRequestFields.anthropic_beta` for explicit
+  Claude beta opt-ins. `nova_top_k` sends values from 0 through 128 for supported Nova v1
+  understanding models. `with_service_tier` and `with_performance_latency` set the corresponding
+  Converse request fields.
+- **Application Inference Profile ARN hints**: when invoking an Application Inference Profile ARN
+  whose identifier does not embed its foundation model ID, call
+  `BedrockProvider::language_with_family(arn, BedrockModelFamily::Anthropic)` (or `AmazonNova`) so
+  cache-point validation, reasoning controls, and strict-tool checks apply the right model-family
+  rules locally.
+- **Media, `video/*`, and `s3://` locations**: Converse encodes user `image/*`, `video/*` (`mkv`,
+  `mov`, `mp4`, `webm`, `flv`, `mpeg`, `mpg`, `wmv`, `3gpp`; inline up to 25 MiB), and supported
+  document blocks from either inline bytes or validated `s3://bucket/key` URLs. Attach
+  `BedrockS3SourceAnnotation::new().with_bucket_owner("123456789012")` to a media part to include
+  `s3Location.bucketOwner` for cross-account S3 access. Repeated or unnamed document attachments are
+  deterministically deduplicated (`document`, `document-2`, ...) across a request.
+  `BedrockDocumentCitations::enabled()` opts a document part into Bedrock citations (encoding
+  `text/plain` documents via `source.text`).
+- **Tools, replay, and Claude 5.6 hints**: `ToolSpec::strict` is forwarded for supported Claude
+  models, and multimodal `ToolOutcome::Parts` is supported on tool results. Non-replayable
+  assistant `ProviderOpaque` parts produce a sanitized warning instead of failing silently,
+  `redactedReasoning` blocks decode cleanly for replay, and `schema_enforcement_failed` stop
+  reasons map to `Incomplete` without releasing unvalidated tool calls. The Claude-on-Bedrock hints
+  checked on 2026-12-24 include `anthropic.claude-opus-5-6`, `anthropic.claude-sonnet-5-6`,
+  `anthropic.claude-fable-5-2`, and `anthropic.claude-mythos-5-2`.
 [Bedrock model cards](https://docs.aws.amazon.com/bedrock/latest/userguide/model-cards.html) ·
 [Converse API](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html)
 

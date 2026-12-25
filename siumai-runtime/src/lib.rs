@@ -95,6 +95,7 @@ mod conversation;
 mod decide;
 mod engine;
 pub mod history;
+mod middleware;
 mod output;
 mod provider_deferred;
 mod run;
@@ -119,10 +120,11 @@ pub use json_schema::{
     JsonSchemaCompilationError, JsonSchemaError, JsonSchemaValidationError, JsonSchemaValidator,
     JsonSchemaViolation, validate_json,
 };
+pub use middleware::AddToolInputExamplesMiddleware;
 pub use output::{
-    Output, OutputMode, OutputSchemaValidator, RepairPolicy, SchemaValidationError,
+    Output, OutputMode, OutputSchemaValidator, RepairPolicy, RepairTextFn, SchemaValidationError,
     StructuredOutputAttemptKind, StructuredOutputError, StructuredOutputFailureKind,
-    StructuredOutputRepair,
+    StructuredOutputRepair, strip_markdown_code_fences,
 };
 pub use partial_json::{
     ArrayElementExtractor, DEFAULT_MAX_PARTIAL_JSON_BYTES, repair_partial_json,
@@ -138,14 +140,16 @@ pub use schema_dialect::{PreparedWireSchema, SchemaDialectError, schema_for};
 pub use sdk::{
     FinishEvent, GenerateTextCall, LazyModel, ModelSource, OnFinishFn, OnStartFn, OnStepFinishFn,
     OnStepStartFn, OnToolEndFn, OnToolStartFn, PrepareStepContext, PrepareStepFn,
-    PrepareStepResult, RunCall, RunStartEvent, StepStartEvent, StepSummary, StopWhen,
-    StreamTextCall, ToolEndEvent, ToolStartEvent, generate_object, generate_text, stream_object,
-    stream_text,
+    PrepareStepResult, RepairToolCallFn, RunCall, RunStartEvent, StepStartEvent, StepSummary,
+    StopWhen, StreamTextCall, ToolCallRepairContext, ToolCallRepairFailureKind, ToolEndEvent,
+    ToolStartEvent, generate_object, generate_text, stream_object, stream_text,
 };
+pub use siumai_core::ToolResultPart;
 pub use smooth_stream::{SmoothChunking, SmoothStreamOptions, smooth_text_stream};
 pub use step_options::StepOptions;
 pub use tool::{
-    DeferredTool, DeferredToolSet, ToolOutcomeAction, ToolOutcomePolicy, ToolSearchOptions,
+    DeferredTool, DeferredToolSet, InvalidArgumentsPolicy, ToolOutcomeAction, ToolOutcomePolicy,
+    ToolSearchOptions,
 };
 pub use typed_tool::{IntoTool, Tool, ToolContext, ToolError, ToolOutput};
 pub use usage::{StepUsageSummary, UsageCoverage};

@@ -200,13 +200,18 @@ fn delegation_completed<T>(result: &RunResult<T>) -> bool {
         LanguageTermination::Completed(LanguageCompletionReason::Stop)
     ) && result.steps().iter().all(|step| {
         crate::output::permits_local_tools(step.response())
-            && step
-                .tool_results()
-                .iter()
-                .all(|result| matches!(result.outcome, ToolOutcome::Success { .. }))
+            && step.tool_results().iter().all(|result| {
+                matches!(
+                    result.outcome,
+                    ToolOutcome::Success { .. } | ToolOutcome::Parts { .. }
+                )
+            })
             && step.response().content().iter().all(|part| match part {
                 ContentPart::ToolResult(result) => {
-                    matches!(result.outcome, ToolOutcome::Success { .. })
+                    matches!(
+                        result.outcome,
+                        ToolOutcome::Success { .. } | ToolOutcome::Parts { .. }
+                    )
                 }
                 ContentPart::ToolCall(call) => {
                     delegated_tool_completed(step, call.owner(), call.id(), call.name())
@@ -229,7 +234,10 @@ fn delegated_tool_completed(
     let matches_call = |result: &siumai_core::ToolResult| {
         result.call_id == id
             && result.name == name
-            && matches!(result.outcome, ToolOutcome::Success { .. })
+            && matches!(
+                result.outcome,
+                ToolOutcome::Success { .. } | ToolOutcome::Parts { .. }
+            )
     };
     match owner {
         ExecutionOwner::Local => step.tool_results().iter().any(matches_call),

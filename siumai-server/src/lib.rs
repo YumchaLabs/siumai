@@ -73,6 +73,7 @@ pub use anthropic_sse::{
 pub use anthropic_sse::{
     into_anthropic_messages_json_response, into_anthropic_messages_json_response_with_mode,
     into_anthropic_messages_sse_response, into_anthropic_messages_sse_response_with_mode,
+    into_anthropic_messages_sse_response_with_policy,
 };
 #[cfg(feature = "gemini-sse")]
 pub use gemini_sse::{
@@ -81,7 +82,9 @@ pub use gemini_sse::{
     encode_language_stream_as_gemini_sse,
 };
 #[cfg(all(feature = "gemini-sse", feature = "axum"))]
-pub use gemini_sse::{into_gemini_json_response, into_gemini_sse_response};
+pub use gemini_sse::{
+    into_gemini_json_response, into_gemini_sse_response, into_gemini_sse_response_with_policy,
+};
 #[cfg(feature = "openai-responses-sse")]
 pub use openai_responses_sse::{
     DecodedResponsesRequest, decode_openai_responses_request,
@@ -91,22 +94,32 @@ pub use openai_responses_sse::{
 #[cfg(all(feature = "openai-responses-sse", feature = "axum"))]
 pub use openai_responses_sse::{
     into_openai_responses_json_response, into_openai_responses_sse_response,
+    into_openai_responses_sse_response_with_policy,
 };
 #[cfg(feature = "openai-sse")]
 pub use openai_sse::{
-    DecodedChatCompletionsRequest, decode_openai_chat_request,
+    DecodedChatCompletionsRequest, OpenAiChatSseOptions, decode_openai_chat_request,
     encode_language_response_as_openai_chat_json, encode_language_stream_as_openai_sse,
+    encode_language_stream_as_openai_sse_with_options,
 };
 #[cfg(all(feature = "openai-sse", feature = "axum"))]
-pub use openai_sse::{into_openai_chat_json_response, into_openai_chat_sse_response};
+pub use openai_sse::{
+    into_openai_chat_json_response, into_openai_chat_sse_response,
+    into_openai_chat_sse_response_with_options, into_openai_chat_sse_response_with_policy,
+};
 #[cfg(feature = "ui-stream")]
 pub use ui_stream::{
     UI_MESSAGE_STREAM_DONE, UI_MESSAGE_STREAM_HEADER, UI_MESSAGE_STREAM_VERSION,
-    UiApprovalDecision, UiMessage, UiMessageChunk, UiMessageError, UiMessagePart, UiMessageRole,
-    UiSteeringPart, UiStreamOptions, UiStreamResumeState, UiStreamStateHandle, UiToolApproval,
-    UiToolInputEncoding, UiToolState, convert_ui_messages_to_model_messages,
-    encode_ui_message_chunk_sse, extract_ui_approval_decisions, project_run_stream_to_ui_chunks,
+    UiApprovalDecision, UiMessage, UiMessageChunk, UiMessageError, UiMessageMetadataEvent,
+    UiMessageMetadataHook, UiMessagePart, UiMessageRole, UiResumeReplayMode, UiSteeringPart,
+    UiStreamErrorHook, UiStreamOptions, UiStreamProjectionOptions, UiStreamResumeState,
+    UiStreamStateHandle, UiToolApproval, UiToolInputEncoding, UiToolState,
+    convert_ui_messages_to_model_messages, encode_ui_message_chunk_sse,
+    extract_ui_approval_decisions, project_run_stream_to_ui_chunks,
     project_run_stream_to_ui_chunks_with_state,
 };
 #[cfg(all(feature = "ui-stream", feature = "axum"))]
-pub use ui_stream::{into_ui_message_sse_response, into_ui_message_sse_response_with_options};
+pub use ui_stream::{
+    into_ui_message_sse_response, into_ui_message_sse_response_with_options,
+    into_ui_message_sse_response_with_policy,
+};

@@ -5,21 +5,24 @@ use serde_json::{Map, Value};
 use siumai_core::{
     ContentPart, DEFAULT_OPAQUE_ITEM_LIMIT, DEFAULT_TOOL_INPUT_BYTE_LIMIT, DecoderLifecycle, Error,
     ErrorKind, ExecutionOwner, LanguageStreamDecoder, LanguageStreamEvent, ModelId,
-    OpaqueProviderBudget, PartialLanguageOutput, PartialLanguageOutputPart, ProviderScope,
-    ResponseDiagnostics, StreamTerminal, Usage, UsageUpdate, UsageValue,
+    OpaqueProviderBudget, OpaqueProviderItem, PartialLanguageOutput, PartialLanguageOutputPart,
+    ProviderProvenance, ProviderScope, ResponseDiagnostics, StreamTerminal, Usage, UsageUpdate,
+    UsageValue, Warning, WarningKind,
 };
 
-use super::MessagesCodecError;
 use super::compaction::is_signed_compaction;
 use super::error::classify_stream_failure;
 use super::native_content::{
     caller_is_replayable, is_hosted_tool_use_kind, toolset_name, validate_caller,
 };
 use super::response::{
-    StreamResponseParts, build_stream_response, decode_content_block, decode_refusal_reason,
-    decode_usage,
+    MessagesDecodeMode, StreamResponseParts, build_stream_response, decode_content_block_with_mode,
+    decode_refusal_reason, decode_usage,
 };
 use super::wire::{StreamEventWire, StreamMessageDeltaWire, StreamMessageStartWire, UsageWire};
+use super::{MessagesCodecError, OPAQUE_TRUNCATED_TOOL_CALL_KIND};
+
+const MAX_TRUNCATED_TOOL_RAW_ARGUMENTS_BYTES: usize = 64 * 1024;
 
 /// Incremental decoder for already-framed Anthropic Messages SSE data.
 ///
@@ -33,6 +36,7 @@ use super::wire::{StreamEventWire, StreamMessageDeltaWire, StreamMessageStartWir
 pub struct MessagesStreamDecoder {
     scope: ProviderScope,
     requested_model: ModelId,
+    decode_mode: MessagesDecodeMode,
     lifecycle: DecoderLifecycle,
     started: bool,
     message_id: Option<String>,
@@ -44,6 +48,7 @@ pub struct MessagesStreamDecoder {
     provider_metadata: BTreeMap<String, Value>,
     refusal_event_emitted: bool,
     truncated_tool_input: bool,
+    truncated_tool_calls: BTreeMap<u64, PartialLanguageOutputPart>,
     active_blocks: BTreeMap<u64, ActiveBlock>,
     completed_blocks: BTreeMap<u64, Vec<ContentPart>>,
     response_diagnostics: ResponseDiagnostics,
@@ -53,6 +58,7 @@ impl fmt::Debug for MessagesStreamDecoder {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
         formatter
             .debug_struct("MessagesStreamDecoder")
+            .field("decode_mode", &self.decode_mode)
             .field("started", &self.started)
             .field("message_id_present", &self.message_id.is_some())
             .field("response_model_present", &self.response_model.is_some())
@@ -60,6 +66,10 @@ impl fmt::Debug for MessagesStreamDecoder {
             .field("stop_sequence_present", &self.stop_sequence.is_some())
             .field("stop_details_present", &self.stop_details.is_some())
             .field("provider_metadata_fields", &self.provider_metadata.len())
+            .field(
+                "truncated_tool_call_count",
+                &self.truncated_tool_calls.len(),
+            )
             .field("active_block_count", &self.active_blocks.len())
             .field("completed_block_count", &self.completed_blocks.len())
             .finish()
@@ -71,6 +81,7 @@ impl MessagesStreamDecoder {
         Self {
             scope,
             requested_model,
+            decode_mode: MessagesDecodeMode::Strict,
             lifecycle: DecoderLifecycle::default(),
             started: false,
             message_id: None,
@@ -82,10 +93,16 @@ impl MessagesStreamDecoder {
             provider_metadata: BTreeMap::new(),
             refusal_event_emitted: false,
             truncated_tool_input: false,
+            truncated_tool_calls: BTreeMap::new(),
             active_blocks: BTreeMap::new(),
             completed_blocks: BTreeMap::new(),
             response_diagnostics: ResponseDiagnostics::default(),
         }
+    }
+
+    pub fn with_decode_mode(mut self, mode: MessagesDecodeMode) -> Self {
+        self.decode_mode = mode;
+        self
     }
 
     pub fn with_response_diagnostics(mut self, diagnostics: ResponseDiagnostics) -> Self {
@@ -125,10 +142,13 @@ impl MessagesStreamDecoder {
                 };
                 Ok(vec![LanguageStreamEvent::Terminal(terminal)])
             }
-            _ => Err(MessagesCodecError::Unsupported {
-                feature: "this Anthropic Messages stream event",
-            }
-            .into()),
+            _ => match self.decode_mode {
+                MessagesDecodeMode::Strict => Err(MessagesCodecError::Unsupported {
+                    feature: "this Anthropic Messages stream event",
+                }
+                .into()),
+                MessagesDecodeMode::Lenient => Ok(Vec::new()),
+            },
         }
     }
 
@@ -233,8 +253,12 @@ impl MessagesStreamDecoder {
         block: ActiveBlock,
     ) -> Result<Vec<LanguageStreamEvent>, MessagesCodecError> {
         let ending = block.ending_event();
+        let truncated_call = block.truncated_tool_call_part();
         let Some(wire_block) = block.into_value()? else {
             self.truncated_tool_input = true;
+            if let Some(part) = truncated_call {
+                self.truncated_tool_calls.insert(index, part);
+            }
             self.completed_blocks.insert(index, Vec::new());
             return Ok(Vec::new());
         };
@@ -244,7 +268,8 @@ impl MessagesStreamDecoder {
             .ok_or(MessagesCodecError::ProtocolViolation {
                 reason: "content block completed before message identity",
             })?;
-        let parts = decode_content_block(&wire_block, &self.scope, model)?;
+        let parts =
+            decode_content_block_with_mode(&wire_block, &self.scope, model, self.decode_mode)?;
         validate_stream_opaque_budget(&self.completed_blocks, &parts)?;
         let mut events = Vec::new();
         for part in &parts {
@@ -295,6 +320,7 @@ impl MessagesStreamDecoder {
             }
             if stop_reason == "refusal" {
                 self.completed_blocks.clear();
+                self.truncated_tool_calls.clear();
             }
             self.stop_reason = Some(stop_reason);
             self.discard_invalid_draft();
@@ -329,6 +355,7 @@ impl MessagesStreamDecoder {
 
     fn discard_invalid_draft(&mut self) {
         if self.stop_reason.as_deref() == Some("schema_enforcement_failed") {
+            self.truncated_tool_calls.clear();
             // Only validated thinking blocks carry replay state independent of the draft.
             self.completed_blocks.retain(|_, parts| {
                 parts.iter().any(|part| match part {
@@ -349,6 +376,7 @@ impl MessagesStreamDecoder {
             self.active_blocks
                 .retain(|_, block| !matches!(block, ActiveBlock::ToolUse { .. }));
             self.truncated_tool_input = false;
+            self.truncated_tool_calls.clear();
         }
         if !self.active_blocks.is_empty() {
             if self.stop_reason.as_deref() == Some("max_tokens")
@@ -382,6 +410,21 @@ impl MessagesStreamDecoder {
             .ok_or(MessagesCodecError::ProtocolViolation {
                 reason: "message_stop omitted model identity",
             })?;
+        let mut warnings = Vec::new();
+        if self.stop_reason.as_deref() == Some("max_tokens") && self.truncated_tool_input {
+            let truncated = std::mem::take(&mut self.truncated_tool_calls);
+            for (index, part) in truncated {
+                let item = retain_truncated_tool_call(&part, &self.scope, &model)?;
+                let parts = vec![ContentPart::ProviderOpaque(item.clone())];
+                validate_stream_opaque_budget(&self.completed_blocks, &parts)?;
+                events.push(LanguageStreamEvent::ProviderOpaque(item));
+                self.completed_blocks.insert(index, parts);
+            }
+            warnings.push(Warning::new(
+                WarningKind::PartialResult,
+                "Anthropic Messages truncated a tool call because max_tokens was reached",
+            ));
+        }
         let content = std::mem::take(&mut self.completed_blocks)
             .into_values()
             .flatten()
@@ -404,6 +447,7 @@ impl MessagesStreamDecoder {
             stop_sequence: self.stop_sequence.take(),
             stop_details: self.stop_details.take(),
             content,
+            warnings,
             usage_wire: &self.usage,
             provider: std::mem::take(&mut self.provider_metadata),
         })?;
@@ -438,6 +482,9 @@ impl MessagesStreamDecoder {
             if !parts.is_empty() {
                 by_index.insert(*index, parts);
             }
+        }
+        for (index, part) in &self.truncated_tool_calls {
+            by_index.insert(*index, vec![part.clone()]);
         }
         for (index, block) in &self.active_blocks {
             let parts = block.partial_parts();
@@ -915,6 +962,22 @@ impl ActiveBlock {
         }
     }
 
+    fn truncated_tool_call_part(&self) -> Option<PartialLanguageOutputPart> {
+        match self {
+            Self::ToolUse {
+                id,
+                name,
+                partial_input,
+                ..
+            } => Some(PartialLanguageOutputPart::TruncatedToolCall {
+                call_id: Some(id.clone()),
+                name: name.clone(),
+                raw_arguments: bounded_raw_arguments(partial_input),
+            }),
+            _ => None,
+        }
+    }
+
     fn partial_parts(&self) -> Vec<PartialLanguageOutputPart> {
         match self {
             Self::Text { text, .. } if !text.is_empty() => {
@@ -925,6 +988,16 @@ impl ActiveBlock {
                     text: thinking.clone(),
                 }]
             }
+            Self::ToolUse {
+                id,
+                name,
+                partial_input,
+                ..
+            } if !partial_input.is_empty() => vec![PartialLanguageOutputPart::TruncatedToolCall {
+                call_id: Some(id.clone()),
+                name: name.clone(),
+                raw_arguments: bounded_raw_arguments(partial_input),
+            }],
             Self::Static { object }
                 if object.get("type").and_then(Value::as_str) == Some("refusal") =>
             {
@@ -1045,6 +1118,39 @@ fn invalid_tool_json() -> MessagesCodecError {
     MessagesCodecError::ProtocolViolation {
         reason: "streamed tool input was not valid JSON",
     }
+}
+
+fn bounded_raw_arguments(raw: &str) -> String {
+    if raw.len() <= MAX_TRUNCATED_TOOL_RAW_ARGUMENTS_BYTES {
+        return raw.to_string();
+    }
+    let mut end = MAX_TRUNCATED_TOOL_RAW_ARGUMENTS_BYTES;
+    while !raw.is_char_boundary(end) {
+        end -= 1;
+    }
+    raw[..end].to_string()
+}
+
+fn retain_truncated_tool_call(
+    part: &PartialLanguageOutputPart,
+    scope: &ProviderScope,
+    model: &ModelId,
+) -> Result<OpaqueProviderItem, MessagesCodecError> {
+    let provenance = ProviderProvenance::from_scope(scope, model.clone())
+        .map_err(MessagesCodecError::InvalidProvenance)?;
+    let data = serde_json::to_value(part).map_err(MessagesCodecError::JsonEncode)?;
+    let mut builder =
+        OpaqueProviderItem::builder(provenance, OPAQUE_TRUNCATED_TOOL_CALL_KIND, data);
+    if let PartialLanguageOutputPart::TruncatedToolCall {
+        call_id: Some(call_id),
+        ..
+    } = part
+    {
+        builder = builder.item_id(call_id.as_str());
+    }
+    builder
+        .build()
+        .map_err(MessagesCodecError::InvalidOpaqueItem)
 }
 
 fn ensure_initial_tool_input_bound(input: Option<&Value>) -> Result<(), MessagesCodecError> {

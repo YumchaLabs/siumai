@@ -368,12 +368,15 @@ impl OpenAiCompatibleProfile {
             responses,
             recommended_mode,
             recommended_scope,
-            tool_suppression_error: UNVERIFIED_SUPPRESSION,
+            tool_suppression_error: |_| None,
             structured_output_schema_rules: StructuredOutputSchemaRules::generic(),
         })
     }
 
-    #[doc(hidden)]
+    /// Control whether `CallOptions::with_tools_disabled(true)` is guaranteed to suppress tools.
+    ///
+    /// Profiles default to supporting tool suppression; opt out only when the backend can still
+    /// invoke server-side tools even after tool declarations are stripped.
     pub fn with_tool_suppression(mut self, supported: bool) -> Self {
         self.tool_suppression_error = if supported {
             |_| None
@@ -381,6 +384,20 @@ impl OpenAiCompatibleProfile {
             UNVERIFIED_SUPPRESSION
         };
         self
+    }
+
+    /// Replace the configured endpoint while enforcing verified-profile official-origin rules.
+    pub fn with_endpoint(
+        mut self,
+        endpoint: EndpointConfig,
+    ) -> Result<Self, OpenAiCompatibleConfigError> {
+        if self.profile.verified_claims().is_some()
+            && !matches!(endpoint.policy(), EndpointPolicy::Official(_))
+        {
+            return Err(OpenAiCompatibleConfigError::VerifiedEndpointMustBeOfficial);
+        }
+        self.endpoint = endpoint;
+        Ok(self)
     }
 
     #[doc(hidden)]
@@ -519,7 +536,7 @@ impl OpenAiCompatibleProfile {
         }
     }
 
-    pub(crate) fn endpoint(&self) -> &EndpointConfig {
+    pub fn endpoint(&self) -> &EndpointConfig {
         &self.endpoint
     }
 

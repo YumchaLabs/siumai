@@ -126,14 +126,12 @@ fn rich_agent_request() -> LanguageRequest {
     );
     LanguageRequest {
         messages: vec![annotated_user, replay],
-        generation: GenerationConfig {
-            max_output_tokens: Some(321),
-            temperature: Some(0.25),
-            top_p: Some(0.8),
-            stop_sequences: vec!["STOP".to_string()],
-            seed: Some(42),
-            reasoning: None,
-        },
+        generation: GenerationConfig::default()
+            .with_max_output_tokens(321)
+            .with_temperature(0.25)
+            .with_top_p(0.8)
+            .with_stop_sequences(["STOP"])
+            .with_seed(42),
         tools: vec![
             ToolSpec::new(
                 "client_search",

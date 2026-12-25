@@ -4,9 +4,13 @@ use std::fmt;
 use std::sync::Arc;
 use std::time::{Duration, Instant};
 
+use http::header::{HeaderName, HeaderValue};
+
 use crate::proxy::HttpTransportRoute;
 use crate::transport::TransportObserver;
-use crate::{RetryPolicy, TransportConfigError, TransportLimits};
+use crate::{
+    RequestBuildError, RequestHeaders, RetryPolicy, TransportConfigError, TransportLimits,
+};
 
 const DEFAULT_CONNECT_TIMEOUT: Duration = Duration::from_secs(10);
 const DEFAULT_CALL_TIMEOUT: Duration = Duration::from_secs(15 * 60);
@@ -166,6 +170,7 @@ pub struct ProviderHttpTransportSettings {
     route: HttpTransportRoute,
     custom_client: Option<TrustedHttpClient>,
     tls_config: Option<HttpClientTlsConfig>,
+    default_headers: RequestHeaders,
 }
 
 impl ProviderHttpTransportSettings {
@@ -260,6 +265,33 @@ impl ProviderHttpTransportSettings {
     pub fn with_retry_policy(mut self, retry_policy: RetryPolicy) -> Self {
         self.retry_policy = retry_policy;
         self
+    }
+
+    /// Attach one validated non-credential default HTTP header sent on every provider
+    /// HTTP call using these settings (for example gateway routing or tenant headers).
+    ///
+    /// Transport-controlled and common credential headers are rejected immediately.
+    /// Per-call headers in [`siumai_core::CallOptions`] override default headers of the
+    /// same name, protocol headers take precedence over both, and provider credential
+    /// collisions are rejected before network submission.
+    pub fn with_default_header(
+        mut self,
+        name: HeaderName,
+        value: HeaderValue,
+    ) -> Result<Self, RequestBuildError> {
+        self.default_headers = self.default_headers.try_insert(name, value)?;
+        Ok(self)
+    }
+
+    /// Replace all validated non-credential default HTTP headers for this settings snapshot.
+    pub fn with_default_headers(mut self, headers: RequestHeaders) -> Self {
+        self.default_headers = headers;
+        self
+    }
+
+    /// Borrow the validated default non-credential HTTP headers.
+    pub fn default_headers(&self) -> &RequestHeaders {
+        &self.default_headers
     }
 
     /// Replace the provider HTTP connection timeout.
@@ -365,6 +397,9 @@ impl ProviderHttpTransportSettings {
                 HttpTransportRoute::SystemProxy => {}
             }
         }
+        if self.default_headers.validate(&self.limits).is_err() {
+            return Err(TransportConfigError::DefaultHeadersInvalid);
+        }
         Ok(())
     }
 }
@@ -382,6 +417,7 @@ impl Default for ProviderHttpTransportSettings {
             route: HttpTransportRoute::SystemProxy,
             custom_client: None,
             tls_config: None,
+            default_headers: RequestHeaders::new(),
         }
     }
 }
@@ -398,6 +434,7 @@ impl fmt::Debug for ProviderHttpTransportSettings {
             .field("route", &self.route)
             .field("custom_client_configured", &self.custom_client.is_some())
             .field("tls_config", &self.tls_config)
+            .field("default_headers", &self.default_headers)
             .field("observer_configured", &self.observer_configured)
             .finish()
     }

@@ -20,7 +20,8 @@ use rmcp::transport::streamable_http_client::{
     StreamableHttpClientTransportConfig, StreamableHttpClientWorker, StreamableHttpError,
     StreamableHttpPostResponse,
 };
-use siumai_core::{PublicDiagnosticText, ResponseDiagnostics};
+use secrecy::{ExposeSecret, SecretString};
+use siumai_core::{Error as CoreError, ErrorKind, PublicDiagnosticText, ResponseDiagnostics};
 use siumai_transport::framing::{SseDecoder, SseEvent};
 use siumai_transport::{
     EndpointError, HttpTransportRoute, ProxyEndpoint, Resolver, SystemResolver,
@@ -29,6 +30,7 @@ use siumai_transport::{
 use sse_stream::Sse;
 use tokio_util::sync::CancellationToken;
 
+use crate::config::McpHttpAuthProvider;
 use crate::error::McpSensitiveDetails;
 use crate::limits::{McpLimits, fits_json};
 use crate::session::DispatchState;
@@ -44,6 +46,7 @@ pub(crate) enum McpHttpClientError {
     Interrupted,
     Route(TransportConfigError),
     Peer(EndpointError),
+    AuthProvider(CoreError),
     MessageTooLarge {
         maximum: usize,
     },
@@ -72,6 +75,10 @@ impl fmt::Debug for McpHttpClientError {
             Self::Peer(error) => formatter
                 .debug_tuple("McpHttpClientError::Peer")
                 .field(error)
+                .finish(),
+            Self::AuthProvider(error) => formatter
+                .debug_struct("McpHttpClientError::AuthProvider")
+                .field("kind", &error.kind())
                 .finish(),
             Self::MessageTooLarge { maximum } => formatter
                 .debug_struct("McpHttpClientError::MessageTooLarge")
@@ -106,6 +113,7 @@ impl fmt::Display for McpHttpClientError {
             Self::Interrupted => formatter.write_str("MCP HTTP request was interrupted"),
             Self::Route(_) => formatter.write_str("MCP HTTP route configuration failed"),
             Self::Peer(_) => formatter.write_str("MCP HTTP peer validation failed"),
+            Self::AuthProvider(_) => formatter.write_str("MCP HTTP authentication provider failed"),
             Self::MessageTooLarge { maximum } => {
                 write!(formatter, "MCP HTTP message exceeded {maximum} bytes")
             }
@@ -125,6 +133,7 @@ impl std::error::Error for McpHttpClientError {
             Self::Request(error) => Some(error),
             Self::Route(error) => Some(error),
             Self::Peer(error) => Some(error),
+            Self::AuthProvider(error) => Some(error),
             Self::InvalidJsonRpc { source, .. } => Some(source),
             Self::Interrupted | Self::MessageTooLarge { .. } | Self::HttpStatus { .. } => None,
         }
@@ -167,7 +176,8 @@ fn collect_sensitive_details(
             }
             McpHttpClientError::Interrupted
             | McpHttpClientError::Route(_)
-            | McpHttpClientError::Peer(_) => {}
+            | McpHttpClientError::Peer(_)
+            | McpHttpClientError::AuthProvider(_) => {}
             McpHttpClientError::MessageTooLarge { .. } => {}
             McpHttpClientError::HttpStatus {
                 endpoint,
@@ -236,6 +246,7 @@ pub(crate) struct BoundedHttpClient {
     close_timeout: Duration,
     lifetime: CancellationToken,
     origin_headers: HeaderMap,
+    auth_provider: Option<Arc<dyn McpHttpAuthProvider>>,
 }
 
 struct McpGuardedDnsResolver {
@@ -314,7 +325,40 @@ impl BoundedHttpClient {
             close_timeout: McpLimits::default().close_timeout(),
             lifetime: CancellationToken::new(),
             origin_headers: HeaderMap::new(),
+            auth_provider: None,
         })
+    }
+
+    async fn resolve_dynamic_bearer(
+        &self,
+        explicit_auth: Option<&str>,
+        refresh: bool,
+    ) -> Result<Option<SecretString>, StreamableHttpError<McpHttpClientError>> {
+        if explicit_auth.is_some() {
+            return Ok(None);
+        }
+        let Some(provider) = &self.auth_provider else {
+            return Ok(None);
+        };
+        let token = if refresh {
+            provider.refresh_after_unauthorized().await
+        } else {
+            provider.bearer_token().await
+        }
+        .map_err(|error| StreamableHttpError::Client(McpHttpClientError::AuthProvider(error)))?;
+        let raw = token.expose_secret();
+        if raw.is_empty()
+            || !raw.bytes().all(|byte| byte.is_ascii_graphic())
+            || sensitive_bearer_header_value(raw).is_err()
+        {
+            return Err(StreamableHttpError::Client(
+                McpHttpClientError::AuthProvider(CoreError::new(
+                    ErrorKind::Authentication,
+                    "MCP HTTP auth provider returned an invalid bearer token",
+                )),
+            ));
+        }
+        Ok(Some(token))
     }
 
     async fn send(
@@ -554,39 +598,75 @@ impl BoundedHttpClient {
         }
         let encoded = serde_json::to_vec(&message).map_err(StreamableHttpError::Deserialize)?;
         let length = encoded.len();
-        let body = match dispatch.clone() {
-            Some(dispatch) => reqwest::Body::wrap_stream(futures_util::stream::once(async move {
-                // DNS, TLS, and the transport queue may stall before HTTP requests their body.
-                dispatch
-                    .begin_submission()
-                    .then_some(encoded)
-                    .ok_or(McpHttpClientError::Interrupted)
-            })),
-            None => reqwest::Body::from(encoded),
-        };
-        let request = self
-            .request(
-                reqwest::Method::POST,
-                uri.as_ref(),
-                session_id.as_deref(),
-                auth_token.as_deref(),
-                None,
-                custom_headers,
-            )
-            .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "))
-            .header(CONTENT_TYPE, JSON_MIME_TYPE)
-            .header(CONTENT_LENGTH, length)
-            .body(body);
-        let send = self.send(request);
-        let response = match dispatch {
-            Some(dispatch) => tokio::select! {
-                biased;
-                () = dispatch.stopped() => Err(McpHttpClientError::Interrupted),
-                result = send => result,
-            },
-            None => send.await,
+
+        let can_refresh = self.auth_provider.is_some() && auth_token.is_none();
+        let mut response = None;
+        for refreshed in [false, true] {
+            if refreshed && !can_refresh {
+                break;
+            }
+            let dynamic_token = match &dispatch {
+                Some(dispatch) => tokio::select! {
+                    biased;
+                    () = dispatch.stopped() => return Err(StreamableHttpError::Client(McpHttpClientError::Interrupted)),
+                    token = self.resolve_dynamic_bearer(auth_token.as_deref(), refreshed) => token?,
+                },
+                None => {
+                    self.resolve_dynamic_bearer(auth_token.as_deref(), refreshed)
+                        .await?
+                }
+            };
+            let effective_auth = auth_token
+                .as_deref()
+                .or_else(|| dynamic_token.as_ref().map(ExposeSecret::expose_secret));
+            let body = match dispatch.clone() {
+                Some(dispatch) => {
+                    let bytes = encoded.clone();
+                    reqwest::Body::wrap_stream(futures_util::stream::once(async move {
+                        // DNS, TLS, and the transport queue may stall before HTTP requests their body.
+                        dispatch
+                            .begin_submission()
+                            .then_some(bytes)
+                            .ok_or(McpHttpClientError::Interrupted)
+                    }))
+                }
+                None => reqwest::Body::from(encoded.clone()),
+            };
+            let request = self
+                .request(
+                    reqwest::Method::POST,
+                    uri.as_ref(),
+                    session_id.as_deref(),
+                    effective_auth,
+                    None,
+                    custom_headers.clone(),
+                )
+                .header(ACCEPT, [EVENT_STREAM_MIME_TYPE, JSON_MIME_TYPE].join(", "))
+                .header(CONTENT_TYPE, JSON_MIME_TYPE)
+                .header(CONTENT_LENGTH, length)
+                .body(body);
+            let send = self.send(request);
+            let candidate = match &dispatch {
+                Some(dispatch) => tokio::select! {
+                    biased;
+                    () = dispatch.stopped() => Err(McpHttpClientError::Interrupted),
+                    result = send => result,
+                },
+                None => send.await,
+            }
+            .map_err(StreamableHttpError::Client)?;
+
+            if candidate.status() == reqwest::StatusCode::UNAUTHORIZED && can_refresh && !refreshed
+            {
+                if let Some(dispatch) = &dispatch {
+                    dispatch.reset_after_unauthorized();
+                }
+                continue;
+            }
+            response = Some(candidate);
+            break;
         }
-        .map_err(StreamableHttpError::Client)?;
+        let response = response.expect("at least one HTTP POST attempt executes");
 
         if let Some(error) = authentication_error(&response)? {
             return Err(error);
@@ -669,21 +749,43 @@ impl BoundedHttpClient {
         auth_token: Option<String>,
         custom_headers: HashMap<HeaderName, HeaderValue>,
     ) -> Result<(), StreamableHttpError<McpHttpClientError>> {
-        let request = self.request(
-            reqwest::Method::DELETE,
-            uri.as_ref(),
-            Some(session_id.as_ref()),
-            auth_token.as_deref(),
-            None,
-            custom_headers,
-        );
+        let can_refresh = self.auth_provider.is_some() && auth_token.is_none();
         // DELETE runs during session teardown when `self.lifetime` is already cancelled, so it
         // uses its own bounded cleanup deadline across both send and any error-body read.
         tokio::time::timeout(self.close_timeout, async {
-            let response = self
-                .send(request)
-                .await
-                .map_err(StreamableHttpError::Client)?;
+            let mut response = None;
+            for refreshed in [false, true] {
+                if refreshed && !can_refresh {
+                    break;
+                }
+                let dynamic_token = self
+                    .resolve_dynamic_bearer(auth_token.as_deref(), refreshed)
+                    .await?;
+                let effective_auth = auth_token
+                    .as_deref()
+                    .or_else(|| dynamic_token.as_ref().map(ExposeSecret::expose_secret));
+                let request = self.request(
+                    reqwest::Method::DELETE,
+                    uri.as_ref(),
+                    Some(session_id.as_ref()),
+                    effective_auth,
+                    None,
+                    custom_headers.clone(),
+                );
+                let candidate = self
+                    .send(request)
+                    .await
+                    .map_err(StreamableHttpError::Client)?;
+                if candidate.status() == reqwest::StatusCode::UNAUTHORIZED
+                    && can_refresh
+                    && !refreshed
+                {
+                    continue;
+                }
+                response = Some(candidate);
+                break;
+            }
+            let response = response.expect("at least one HTTP DELETE attempt executes");
             if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
                 return Ok(());
             }
@@ -713,22 +815,44 @@ impl BoundedHttpClient {
         max_sse_event_size: usize,
     ) -> Result<BoxStream<'static, Result<Sse, SseError>>, StreamableHttpError<McpHttpClientError>>
     {
-        let request = self
-            .request(
-                reqwest::Method::GET,
-                uri.as_ref(),
-                session_id.as_deref(),
-                auth_token.as_deref(),
-                last_event_id.as_deref(),
-                custom_headers,
-            )
-            .header(ACCEPT, EVENT_STREAM_MIME_TYPE);
-        let response = tokio::select! {
-            biased;
-            () = self.lifetime.cancelled() => Err(McpHttpClientError::Interrupted),
-            result = self.send(request) => result,
+        let can_refresh = self.auth_provider.is_some() && auth_token.is_none();
+        let mut response = None;
+        for refreshed in [false, true] {
+            if refreshed && !can_refresh {
+                break;
+            }
+            let dynamic_token = tokio::select! {
+                biased;
+                () = self.lifetime.cancelled() => return Err(StreamableHttpError::Client(McpHttpClientError::Interrupted)),
+                token = self.resolve_dynamic_bearer(auth_token.as_deref(), refreshed) => token?,
+            };
+            let effective_auth = auth_token
+                .as_deref()
+                .or_else(|| dynamic_token.as_ref().map(ExposeSecret::expose_secret));
+            let request = self
+                .request(
+                    reqwest::Method::GET,
+                    uri.as_ref(),
+                    session_id.as_deref(),
+                    effective_auth,
+                    last_event_id.as_deref(),
+                    custom_headers.clone(),
+                )
+                .header(ACCEPT, EVENT_STREAM_MIME_TYPE);
+            let candidate = tokio::select! {
+                biased;
+                () = self.lifetime.cancelled() => Err(McpHttpClientError::Interrupted),
+                result = self.send(request) => result,
+            }
+            .map_err(StreamableHttpError::Client)?;
+            if candidate.status() == reqwest::StatusCode::UNAUTHORIZED && can_refresh && !refreshed
+            {
+                continue;
+            }
+            response = Some(candidate);
+            break;
         }
-        .map_err(StreamableHttpError::Client)?;
+        let response = response.expect("at least one HTTP GET attempt executes");
         if response.status() == reqwest::StatusCode::METHOD_NOT_ALLOWED {
             return Err(StreamableHttpError::ServerDoesNotSupportSse);
         }
@@ -870,6 +994,7 @@ pub(crate) fn http_transport(
     close_timeout: Duration,
     route: &HttpTransportRoute,
     origin_headers: HeaderMap,
+    auth_provider: Option<Arc<dyn McpHttpAuthProvider>>,
     lifetime: CancellationToken,
 ) -> Result<StreamableHttpClientTransport<BoundedHttpClient>, McpHttpClientError> {
     let config = http_transport_config(uri, max_message_bytes);
@@ -877,6 +1002,7 @@ pub(crate) fn http_transport(
     client.close_timeout = close_timeout;
     client.lifetime = lifetime.clone();
     client.origin_headers = origin_headers;
+    client.auth_provider = auth_provider;
     Ok(StreamableHttpClientTransport::spawn_with_ct(
         StreamableHttpClientWorker::new(client, config),
         lifetime.child_token(),
@@ -1000,10 +1126,14 @@ mod tests {
     fn tls_acceptor(certificate: &str, private_key: &str) -> TlsAcceptor {
         let certificate = CertificateDer::from(decode(certificate));
         let private_key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(decode(private_key)));
-        let config = ServerConfig::builder()
-            .with_no_client_auth()
-            .with_single_cert(vec![certificate], private_key)
-            .unwrap();
+        let config = ServerConfig::builder_with_provider(
+            tokio_rustls::rustls::crypto::aws_lc_rs::default_provider().into(),
+        )
+        .with_safe_default_protocol_versions()
+        .unwrap()
+        .with_no_client_auth()
+        .with_single_cert(vec![certificate], private_key)
+        .unwrap();
         TlsAcceptor::from(Arc::new(config))
     }
 
@@ -1170,11 +1300,14 @@ mod tests {
         let cancellation = Cancellation::new();
         let cancel_read = cancellation.clone();
         let server = async move {
+            let mut cancelled_request_id = None;
             for method in [
                 "initialize",
                 "notifications/initialized",
                 "resources/list",
                 "resources/read",
+                "notifications/cancelled",
+                "resources/list",
             ] {
                 let (stream, _) = listener.accept().await.unwrap();
                 let mut stream = BufReader::new(stream);
@@ -1205,15 +1338,30 @@ mod tests {
                             .unwrap();
                         continue;
                     }
-                    "resources/list" => json!({"resources": [
+                    "resources/list" if cancelled_request_id.is_none() => json!({"resources": [
                         {"name": "one", "uri": "file:///one"}, {"name": "two", "uri": "file:///two"}
                     ]}),
                     "resources/read" => {
                         assert_eq!(request["params"]["uri"], "file:///one");
+                        cancelled_request_id = Some(request["id"].clone());
                         cancel_read.cancel();
                         assert_eq!(stream.read(&mut [0; 1]).await.unwrap(), 0);
-                        break;
+                        continue;
                     }
+                    "notifications/cancelled" => {
+                        assert_eq!(
+                            Some(&request["params"]["requestId"]),
+                            cancelled_request_id.as_ref()
+                        );
+                        stream
+                            .write_all(&fixed_response(202, JSON_MIME_TYPE, b""))
+                            .await
+                            .unwrap();
+                        continue;
+                    }
+                    "resources/list" => json!({"resources": [
+                        {"name": "one", "uri": "file:///one"}
+                    ]}),
                     _ => unreachable!(),
                 };
                 let response = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
@@ -1254,10 +1402,10 @@ mod tests {
                     .kind(),
                 ErrorKind::Cancelled
             );
-            assert!(matches!(
-                session.list_resources().await,
-                Err(McpError::Closed)
-            ));
+            // Shared HTTP session stays alive after cancelling a single in-flight read.
+            let resources = session.list_resources().await.unwrap();
+            assert_eq!(resources.len(), 1);
+            assert_eq!(resources[0].uri, "file:///one");
             session.close().await.unwrap();
         };
         tokio::time::timeout(Duration::from_secs(8), async {
@@ -1557,7 +1705,7 @@ mod tests {
                         "jsonrpc": "2.0",
                         "id": value["id"].clone(),
                         "result": {
-                            "protocolVersion": value["params"]["protocolVersion"].clone(),
+                            "protocolVersion": rmcp::model::ProtocolVersion::LATEST_WITH_INITIALIZE.as_str(),
                             "capabilities": {},
                             "serverInfo": { "name": "replay-probe", "version": "1" }
                         }
@@ -2032,5 +2180,196 @@ mod tests {
         ));
         assert!(started.elapsed() < Duration::from_secs(1));
         server2.abort();
+    }
+
+    struct RotatingAuthProvider {
+        tokens: std::sync::Mutex<Vec<&'static str>>,
+        refresh_calls: AtomicUsize,
+        bearer_calls: AtomicUsize,
+    }
+
+    #[async_trait::async_trait]
+    impl crate::McpHttpAuthProvider for RotatingAuthProvider {
+        async fn bearer_token(&self) -> Result<secrecy::SecretString, siumai_core::Error> {
+            self.bearer_calls.fetch_add(1, Ordering::SeqCst);
+            let tokens = self.tokens.lock().unwrap();
+            let current = tokens.first().copied().unwrap_or("fallback-token");
+            Ok(secrecy::SecretString::from(current.to_owned()))
+        }
+
+        async fn refresh_after_unauthorized(
+            &self,
+        ) -> Result<secrecy::SecretString, siumai_core::Error> {
+            self.refresh_calls.fetch_add(1, Ordering::SeqCst);
+            let mut tokens = self.tokens.lock().unwrap();
+            if tokens.len() > 1 {
+                tokens.remove(0);
+            }
+            let current = tokens.first().copied().unwrap_or("refreshed-token");
+            Ok(secrecy::SecretString::from(current.to_owned()))
+        }
+    }
+
+    #[tokio::test]
+    async fn dynamic_http_auth_provider_refreshes_once_on_401_and_caps_persistent_401() {
+        use serde_json::{Value, json};
+        use std::sync::Arc;
+        use std::time::Duration;
+        use tokio::io::{AsyncBufReadExt, BufReader};
+
+        use crate::{McpError, McpHttpConfig, McpHttpEndpointPolicy, McpSession};
+
+        // 1. Mutual exclusion with static bearer / Authorization header.
+        let provider = Arc::new(RotatingAuthProvider {
+            tokens: std::sync::Mutex::new(vec!["expired-secret-token", "fresh-secret-token"]),
+            refresh_calls: AtomicUsize::new(0),
+            bearer_calls: AtomicUsize::new(0),
+        });
+        assert!(matches!(
+            McpHttpConfig::new("https://mcp.example.invalid")
+                .with_bearer_token("static")
+                .unwrap()
+                .with_auth_provider(provider.clone()),
+            Err(McpError::ConflictingHttpAuthorization)
+        ));
+        assert!(matches!(
+            McpHttpConfig::new("https://mcp.example.invalid")
+                .with_auth_provider(provider.clone())
+                .unwrap()
+                .with_bearer_token("static"),
+            Err(McpError::ConflictingHttpAuthorization)
+        ));
+
+        // 2. End-to-end session: `initialize` hits 401 with expired token -> auto refreshes once -> succeeds.
+        let listener = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let url = format!("http://{}/mcp", listener.local_addr().unwrap());
+        let server = async move {
+            let mut rejected_once = false;
+            for _ in 0..4 {
+                let (stream, _) = listener.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut head = String::new();
+                loop {
+                    let start = head.len();
+                    assert!(stream.read_line(&mut head).await.unwrap() > 0);
+                    if &head[start..] == "\r\n" {
+                        break;
+                    }
+                }
+                let auth = header(&head, "authorization").map(str::to_owned);
+                let length: usize = header(&head, "content-length").unwrap().parse().unwrap();
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                let request: Value = serde_json::from_slice(&body).unwrap();
+                if auth.as_deref() == Some("Bearer expired-secret-token") {
+                    assert!(!rejected_once);
+                    rejected_once = true;
+                    stream
+                        .write_all(
+                            b"HTTP/1.1 401 Unauthorized\r\nWWW-Authenticate: Bearer error=\"invalid_token\"\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                        )
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                assert_eq!(auth.as_deref(), Some("Bearer fresh-secret-token"));
+                let method = request["method"].as_str().unwrap();
+                if method == "notifications/initialized" {
+                    stream
+                        .write_all(&fixed_response(202, JSON_MIME_TYPE, b""))
+                        .await
+                        .unwrap();
+                    continue;
+                }
+                let result = match method {
+                    "initialize" => json!({
+                        "protocolVersion": request["params"]["protocolVersion"],
+                        "capabilities": {"prompts": {}},
+                        "serverInfo": {"name": "auth-refresh-fixture", "version": "1"}
+                    }),
+                    "prompts/list" => json!({"prompts": []}),
+                    other => panic!("unexpected method {other}"),
+                };
+                let response = json!({"jsonrpc": "2.0", "id": request["id"], "result": result});
+                stream
+                    .write_all(&fixed_response(
+                        200,
+                        JSON_MIME_TYPE,
+                        &serde_json::to_vec(&response).unwrap(),
+                    ))
+                    .await
+                    .unwrap();
+            }
+        };
+        let client = async {
+            let config = McpHttpConfig::new(url)
+                .with_auth_provider(provider.clone())
+                .unwrap()
+                .with_endpoint_policy(McpHttpEndpointPolicy::AllowHttpLoopback)
+                .with_route(HttpTransportRoute::Direct)
+                .with_connect_timeout(Duration::from_secs(2))
+                .unwrap()
+                .with_discovery_timeout(Duration::from_secs(2))
+                .unwrap();
+            let debug = format!("{config:?}");
+            assert!(!debug.contains("expired-secret-token"));
+            assert!(!debug.contains("fresh-secret-token"));
+            assert!(debug.contains("has_auth_provider: true"));
+            let session = McpSession::connect_http(config).await.unwrap();
+            assert!(session.list_prompts().await.unwrap().is_empty());
+            session.close().await.unwrap();
+        };
+        tokio::time::timeout(Duration::from_secs(8), async {
+            tokio::join!(server, client);
+        })
+        .await
+        .unwrap();
+        assert_eq!(provider.refresh_calls.load(Ordering::SeqCst), 1);
+
+        // 3. Persistent 401 calls `refresh_after_unauthorized` at most once per request and never leaks tokens.
+        let persistent_provider = Arc::new(RotatingAuthProvider {
+            tokens: std::sync::Mutex::new(vec!["stale-secret-1", "still-bad-secret-2"]),
+            refresh_calls: AtomicUsize::new(0),
+            bearer_calls: AtomicUsize::new(0),
+        });
+        let listener2 = TcpListener::bind("127.0.0.1:0").await.unwrap();
+        let uri2: Arc<str> = Arc::from(format!("http://{}/mcp", listener2.local_addr().unwrap()));
+        let server2 = tokio::spawn(async move {
+            for _ in 0..2 {
+                let (stream, _) = listener2.accept().await.unwrap();
+                let mut stream = BufReader::new(stream);
+                let mut head = String::new();
+                loop {
+                    let start = head.len();
+                    if stream.read_line(&mut head).await.unwrap() == 0 {
+                        break;
+                    }
+                    if &head[start..] == "\r\n" {
+                        break;
+                    }
+                }
+                let length: usize = header(&head, "content-length").unwrap().parse().unwrap();
+                let mut body = vec![0; length];
+                stream.read_exact(&mut body).await.unwrap();
+                stream
+                    .write_all(
+                        b"HTTP/1.1 401 Unauthorized\r\nContent-Length: 0\r\nConnection: close\r\n\r\n",
+                    )
+                    .await
+                    .unwrap();
+            }
+        });
+        let mut bounded = BoundedHttpClient::new(4096).unwrap();
+        bounded.auth_provider = Some(persistent_provider.clone());
+        let err = bounded
+            .post_message(uri2, ping(), None, None, HashMap::new())
+            .await
+            .unwrap_err();
+        server2.await.unwrap();
+        assert_eq!(persistent_provider.bearer_calls.load(Ordering::SeqCst), 1);
+        assert_eq!(persistent_provider.refresh_calls.load(Ordering::SeqCst), 1);
+        let text = format!("{err:?} {err}");
+        assert!(!text.contains("stale-secret-1"));
+        assert!(!text.contains("still-bad-secret-2"));
     }
 }

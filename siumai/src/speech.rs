@@ -70,6 +70,7 @@ where
 
 /// Source of a shared [`SpeechModel`] for [`generate_speech`].
 pub trait SpeechModelSource: Send + 'static {
+    /// Resolve this source into a shared speech synthesis model handle.
     fn resolve_speech_model(self) -> Result<Arc<dyn SpeechModel>, Error>;
 }
 

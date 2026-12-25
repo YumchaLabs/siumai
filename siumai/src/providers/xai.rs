@@ -25,6 +25,7 @@ pub use siumai_providers_compat::xai::{
 };
 pub use siumai_providers_compat::{BearerCredential, CredentialRequest};
 
+/// Known xAI Grok language, code, image, speech, transcription, and video model constants.
 pub mod models {
     pub use siumai_providers_compat::xai::providers::xai::models::{
         OFFICIAL_SOURCE, VERIFIED_ON, code, hints, image, language, recommended, speech,
@@ -32,6 +33,7 @@ pub mod models {
     };
 }
 
+/// Typed xAI options for Chat, Responses, reasoning, and live search.
 pub mod options {
     pub use siumai_providers_compat::xai::{
         NewsSearchSource, RssSearchSource, SearchMode, SearchSource, WebSearchSource,
@@ -41,6 +43,7 @@ pub mod options {
     };
 }
 
+/// xAI hosted tools (web search, X search, file search, code execution, image generation, and MCP).
 pub mod tools {
     pub use siumai_providers_compat::xai::tools::{
         XaiFileSearchTool, XaiImageGenerationAction, XaiMcpSecret, XaiMcpTool, XaiResponsesTool,

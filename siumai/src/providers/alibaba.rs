@@ -38,6 +38,7 @@ pub mod experimental {
     };
 }
 
+/// Typed Alibaba Cloud Model Studio request and prompt-cache options.
 pub mod options {
     pub use siumai_providers_compat::alibaba::options::{
         ALIBABA_SESSION_CACHE_HEADER, AlibabaChatOptions, AlibabaMessagesOptions,

@@ -19,7 +19,7 @@ use siumai_protocol_openai::responses::{
     encode_request_with_content_resolver, encode_request_with_native_input,
 };
 
-use super::annotations::OpenAiAnnotationResolver;
+use super::annotations::{OpenAiAnnotationResolver, OpenAiContentOptions};
 use super::catalog::{GPT_6_2_ASTRA, GPT_6_2_SOL};
 use super::language_execution::{
     BackgroundDirectDecoder, ChatDirectDecoder, ChatSseDecoder, ResponsesDirectDecoder,
@@ -156,6 +156,9 @@ impl OpenAiResponsesModel {
         .with_extra(merged.wire)
         .with_tools_disabled(merged.tools_disabled)
         .with_media_dialect(ResponsesMediaDialect::native().with_audio_input(audio_input));
+        if let Some(system_message_mode) = merged.system_message_mode {
+            encoding = encoding.with_system_message_mode(system_message_mode);
+        }
         for tool in merged.native_tools {
             encoding = encoding.with_native_tool(tool);
         }
@@ -760,7 +763,86 @@ fn validate_official_request(
             super::tools::validate_hosted_image_format(tool)?;
         }
     }
+    if is_known_prompt_cache_breakpoint_incompatible(model.model_id().as_str())
+        && request_has_prompt_cache_breakpoint(request)?
+    {
+        return Err(Error::invalid_input(
+            "the selected OpenAI model does not support prompt_cache_breakpoint annotations",
+        ));
+    }
     Ok(())
+}
+
+fn is_known_prompt_cache_breakpoint_incompatible(model: &str) -> bool {
+    let lower = model.to_ascii_lowercase();
+    matches!(
+        lower.as_str(),
+        "gpt-5"
+            | "gpt-5.1"
+            | "gpt-5.2"
+            | "gpt-5.3"
+            | "gpt-5.4"
+            | "gpt-5.5"
+            | "gpt-4"
+            | "gpt-4o"
+            | "gpt-4.1"
+            | "gpt-4.5"
+            | "chatgpt-4o-latest"
+            | "o1"
+            | "o3"
+            | "o4-mini"
+    ) || [
+        "gpt-5-",
+        "gpt-5.1-",
+        "gpt-5.2-",
+        "gpt-5.3-",
+        "gpt-5.4-",
+        "gpt-5.5-",
+        "gpt-4-",
+        "gpt-4o-",
+        "gpt-4.1-",
+        "gpt-4.5-",
+        "gpt-3.5-",
+        "gpt-audio",
+        "o1-",
+        "o3-",
+        "o4-mini-",
+    ]
+    .iter()
+    .any(|prefix| lower.starts_with(prefix))
+}
+
+fn request_has_prompt_cache_breakpoint(request: &LanguageRequest) -> Result<bool, Error> {
+    for message in &request.messages {
+        for part in message.content() {
+            let has_shared_breakpoint = part
+                .annotations()
+                .decode::<OpenAiContentOptions>()
+                .map_err(|source| {
+                    Error::new(ErrorKind::InvalidInput, "invalid OpenAI content annotation")
+                        .with_source(source)
+                })?
+                .is_some();
+            if has_shared_breakpoint {
+                return Ok(true);
+            }
+            let has_responses_breakpoint = part
+                .annotations()
+                .decode::<super::responses_content::OpenAiResponsesContentOptions>()
+                .map_err(|source| {
+                    Error::new(
+                        ErrorKind::InvalidInput,
+                        "invalid OpenAI Responses content annotation",
+                    )
+                    .with_source(source)
+                })?
+                .is_some_and(|options| options.cache_ttl().is_some());
+            if has_responses_breakpoint {
+                return Ok(true);
+            }
+        }
+    }
+    Ok(false)
 }
 
 fn normalize_request(
@@ -2788,5 +2870,118 @@ mod tests {
         assert_eq!(body["temperature"], 0.7);
         assert_eq!(body["top_p"], 0.9);
         assert_eq!(body["top_logprobs"], 5);
+    }
+
+    #[test]
+    fn responses_options_wire_include_obfuscation_and_system_message_mode() {
+        let model = provider().responses(GPT_5_6_SOL).unwrap();
+        let typed = OpenAiResponsesOptions::new()
+            .with_include_obfuscation(false)
+            .with_system_message_mode(
+                siumai_protocol_openai::responses::SystemMessageMode::Instructions,
+            );
+        let call = CallOptions::default()
+            .with_provider_options_for(&model, &typed)
+            .unwrap();
+        let request =
+            LanguageRequest::new(vec![Message::system("Be concise."), Message::user("hello")]);
+
+        let (req, merged) = prepare_request(
+            &model.runtime,
+            &model,
+            OpenAiApiMode::Responses,
+            request.clone(),
+            &call,
+        )
+        .unwrap();
+        let stream_body = model.http_body(&req, true, merged).unwrap();
+        assert_eq!(stream_body["instructions"], "Be concise.");
+        assert_eq!(stream_body["input"].as_array().unwrap().len(), 1);
+        assert_eq!(stream_body["stream_options"]["include_obfuscation"], false);
+        assert!(stream_body.get("system_message_mode").is_none());
+
+        let (req, merged) = prepare_request(
+            &model.runtime,
+            &model,
+            OpenAiApiMode::Responses,
+            request,
+            &call,
+        )
+        .unwrap();
+        let buffered_body = model.http_body(&req, false, merged).unwrap();
+        assert!(buffered_body.get("stream_options").is_none());
+    }
+
+    #[test]
+    fn official_prompt_cache_breakpoint_guard_rejects_known_incompatible_models_only() {
+        use crate::configured::catalog::{GPT_5_4, GPT_6_3_ASTRA};
+
+        let official = OpenAiProvider::builder(OpenAiCredential::api_key("test-api-key"))
+            .build()
+            .unwrap();
+        let _skills = official.skills();
+
+        let shared_breakpoint = request_with_cache_markers(1);
+        let responses_ttl_breakpoint = LanguageRequest::new(vec![Message::new(
+            MessageRole::User,
+            [MessagePart::text("prefix")
+                .with_provider_annotation(
+                    &super::super::responses_content::OpenAiResponsesContentOptions::new()
+                        .with_cache_ttl(OpenAiPromptCacheTtl::ThirtyMinutes),
+                )
+                .unwrap()],
+        )]);
+
+        for incompatible in [GPT_5_5, GPT_5_4, "gpt-4o", "o3"] {
+            let responses = official.responses(incompatible).unwrap();
+            let err = prepare_request(
+                &responses.runtime,
+                &responses,
+                OpenAiApiMode::Responses,
+                shared_breakpoint.clone(),
+                &CallOptions::default(),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(err.kind(), ErrorKind::InvalidInput, "{incompatible}");
+
+            let ttl_err = prepare_request(
+                &responses.runtime,
+                &responses,
+                OpenAiApiMode::Responses,
+                responses_ttl_breakpoint.clone(),
+                &CallOptions::default(),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(ttl_err.kind(), ErrorKind::InvalidInput, "{incompatible}");
+
+            let chat = official.chat_completions(incompatible).unwrap();
+            let chat_err = prepare_request(
+                &chat.runtime,
+                &chat,
+                OpenAiApiMode::ChatCompletions,
+                shared_breakpoint.clone(),
+                &CallOptions::default(),
+            )
+            .err()
+            .unwrap();
+            assert_eq!(chat_err.kind(), ErrorKind::InvalidInput, "{incompatible}");
+        }
+
+        for allowed in [GPT_5_6_SOL, GPT_6_3_ASTRA, "gpt-7-future"] {
+            let responses = official.responses(allowed).unwrap();
+            assert!(
+                prepare_request(
+                    &responses.runtime,
+                    &responses,
+                    OpenAiApiMode::Responses,
+                    shared_breakpoint.clone(),
+                    &CallOptions::default(),
+                )
+                .is_ok(),
+                "{allowed}"
+            );
+        }
     }
 }

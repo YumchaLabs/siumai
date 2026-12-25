@@ -9,12 +9,17 @@ use siumai_core::{
 use crate::annotations::{cache_point, validate_cache_points};
 use crate::endpoint::is_managed_prompt;
 use crate::http::json_len;
-use crate::models::{base_model, is_known_non_anthropic};
+use crate::models::{base_model, is_known_non_anthropic, supports_strict_tools};
 use crate::options::normalized_key;
-use crate::{BedrockConverseOptions, BedrockReasoningConfig};
+use crate::{
+    BedrockConverseOptions, BedrockModelFamily, BedrockReasoningConfig, BedrockS3SourceAnnotation,
+};
 
 use super::{
-    media::{InlineMedia, image_format, plan_document, plan_image},
+    media::{
+        DocumentNameRegistry, InlineMedia, image_format, plan_document, plan_image, plan_video,
+        video_format,
+    },
     reasoning,
     response::{REASONING_ITEM, Reasoning, valid_tool_id},
     schema, tool_result,
@@ -22,6 +27,7 @@ use super::{
 
 pub(super) fn encode(
     descriptor: &ModelDescriptor,
+    family: Option<BedrockModelFamily>,
     mut request: LanguageRequest,
     options: BedrockConverseOptions,
     tools_disabled: bool,
@@ -37,6 +43,7 @@ pub(super) fn encode(
             ));
         }
         if options.reasoning.is_some()
+            || options.thinking_display.is_some()
             || !options.anthropic_beta.is_empty()
             || options.nova_top_k.is_some()
             || !options.additional_model_request_fields.is_empty()
@@ -98,11 +105,13 @@ pub(super) fn encode(
     if !system.is_empty() {
         body.insert("system".into(), Value::Array(system));
     }
+    let model = base_model(model_id);
     let inference = inference_config(&request.generation)?;
     if !inference.is_empty() {
         body.insert("inferenceConfig".into(), Value::Object(inference));
     }
-    if let Some(config) = tool_config(&request.tools, request.tool_choice.as_ref())? {
+    if let Some(config) = tool_config(model, family, &request.tools, request.tool_choice.as_ref())?
+    {
         body.insert("toolConfig".into(), config);
     }
     if let Some(spec) = &request.structured_output {
@@ -130,9 +139,8 @@ pub(super) fn encode(
     if let Some(tier) = options.service_tier {
         body.insert("serviceTier".into(), json!({"type": tier}));
     }
-    let model = base_model(model_id);
     let mut additional = options.additional_model_request_fields;
-    if is_known_non_anthropic(model) {
+    if is_known_non_anthropic(model) || family == Some(BedrockModelFamily::AmazonNova) {
         if !options.anthropic_beta.is_empty()
             || additional
                 .keys()
@@ -142,15 +150,18 @@ pub(super) fn encode(
                 "anthropic_beta requires an Anthropic model on Bedrock",
             ));
         }
-        if matches!(
-            options.reasoning,
-            Some(
-                BedrockReasoningConfig::Adaptive
-                    | BedrockReasoningConfig::Effort(_)
-                    | BedrockReasoningConfig::Disabled
-                    | BedrockReasoningConfig::BudgetTokens(_)
+        if options.thinking_display.is_some()
+            || matches!(
+                options.reasoning,
+                Some(
+                    BedrockReasoningConfig::Adaptive
+                        | BedrockReasoningConfig::Effort(_)
+                        | BedrockReasoningConfig::Disabled
+                        | BedrockReasoningConfig::BudgetTokens(_)
+                        | BedrockReasoningConfig::BetweenTools
+                )
             )
-        ) {
+        {
             return Err(Error::unsupported(
                 "Claude reasoning options require an Anthropic model on Bedrock",
             ));
@@ -161,15 +172,21 @@ pub(super) fn encode(
     }
     reasoning::encode(
         model,
+        family,
         &request.generation,
         options.reasoning,
+        options.thinking_display,
         &mut additional,
     )?;
-    if let Some(top_k) = options.nova_top_k {
-        reasoning::nova_top_k(model, top_k, &mut additional)?;
-    }
+    reasoning::encode_top_k(
+        model,
+        family,
+        request.generation.top_k,
+        options.nova_top_k,
+        &mut additional,
+    )?;
     reasoning::validate_combinations(model, &request, &additional)?;
-    validate_cache_points(model, &body, &additional)?;
+    validate_cache_points(model, family, &body, &additional)?;
     if !additional.is_empty() {
         body.insert(
             "additionalModelRequestFields".into(),
@@ -230,6 +247,7 @@ fn plan_messages<'a>(
     let mut system = Vec::new();
     let mut warnings = Vec::new();
     let mut turns: Vec<PlannedTurn<'a>> = Vec::new();
+    let mut document_names = DocumentNameRegistry::default();
     for message in &request.messages {
         let role = message.role();
         if is_instruction(role) && !turns.is_empty() {
@@ -247,11 +265,30 @@ fn plan_messages<'a>(
                     Error::invalid_input("invalid Bedrock document citations").with_source(source)
                 })?
                 .is_some();
+            let s3_source = part
+                .annotations()
+                .decode::<BedrockS3SourceAnnotation>()
+                .map_err(|source| {
+                    Error::invalid_input("invalid Bedrock S3 source annotation").with_source(source)
+                })?;
             if citations
-                && !matches!(part.content(), ContentPart::Media(media) if role == MessageRole::User && image_format(&media.media_type).is_none())
+                && !matches!(
+                    part.content(),
+                    ContentPart::Media(media)
+                        if role == MessageRole::User
+                            && image_format(&media.media_type).is_none()
+                            && video_format(&media.media_type).is_none()
+                )
             {
                 return Err(Error::invalid_input(
                     "Bedrock citations require a user document",
+                ));
+            }
+            if s3_source.is_some()
+                && !matches!(part.content(), ContentPart::Media(_) if role == MessageRole::User)
+            {
+                return Err(Error::invalid_input(
+                    "Bedrock S3 source annotations require a user media part",
                 ));
             }
             let mut attachment = None;
@@ -266,10 +303,11 @@ fn plan_messages<'a>(
                 }
                 ContentPart::Media(media) if role == MessageRole::User => {
                     let (wire, source) = if image_format(&media.media_type).is_some() {
-                        let (wire, image) = plan_image(media)?;
-                        (wire, Some(image))
+                        plan_image(media, s3_source.as_ref())?
+                    } else if video_format(&media.media_type).is_some() {
+                        plan_video(media, s3_source.as_ref())?
                     } else {
-                        plan_document(media, citations)?
+                        plan_document(media, citations, s3_source.as_ref(), &mut document_names)?
                     };
                     attachment = source;
                     Some(wire)
@@ -287,7 +325,9 @@ fn plan_messages<'a>(
                         json!({"toolUse": {"toolUseId": call.id(), "name": call.name(), "input": call.arguments()}}),
                     )
                 }
-                ContentPart::ToolResult(result) => Some(tool_result::encode(result, part)?),
+                ContentPart::ToolResult(result) => {
+                    Some(tool_result::encode(result, part, &mut document_names)?)
+                }
                 ContentPart::ProviderOpaque(item)
                     if message.role() == MessageRole::Assistant
                         && item.kind() == REASONING_ITEM
@@ -427,6 +467,11 @@ fn inference_config(config: &GenerationConfig) -> Result<Map<String, Value>, Err
             "Bedrock Converse has no portable seed parameter",
         ));
     }
+    if config.presence_penalty.is_some() || config.frequency_penalty.is_some() {
+        return Err(Error::unsupported(
+            "Bedrock Converse has no portable presence_penalty or frequency_penalty parameter",
+        ));
+    }
     let mut body = Map::new();
     if let Some(tokens) = config.max_output_tokens {
         if !(1..=i32::MAX as u64).contains(&tokens) {
@@ -466,7 +511,12 @@ pub(super) fn valid_tool_name(name: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
-fn tool_config(tools: &[ToolSpec], choice: Option<&ToolChoice>) -> Result<Option<Value>, Error> {
+fn tool_config(
+    model: &str,
+    family: Option<BedrockModelFamily>,
+    tools: &[ToolSpec],
+    choice: Option<&ToolChoice>,
+) -> Result<Option<Value>, Error> {
     if tools.is_empty() {
         if !matches!(choice, None | Some(ToolChoice::Auto | ToolChoice::None)) {
             return Err(Error::invalid_input(
@@ -487,6 +537,7 @@ fn tool_config(tools: &[ToolSpec], choice: Option<&ToolChoice>) -> Result<Option
         }
         _ => return Err(Error::unsupported("unsupported Bedrock tool choice")),
     };
+    let model_supports_strict = supports_strict_tools(model, family);
     let mut specifications = Vec::new();
     for tool in tools {
         if !valid_tool_name(tool.name())
@@ -500,6 +551,19 @@ fn tool_config(tools: &[ToolSpec], choice: Option<&ToolChoice>) -> Result<Option
         if let Some(description) = tool.description() {
             spec["description"] = json!(description);
         }
+        if let Some(strict) = tool.strict() {
+            if strict {
+                if !model_supports_strict {
+                    return Err(Error::unsupported(
+                        "this Bedrock model does not support strict tool schemas",
+                    ));
+                }
+                validate_strict_tool_schema(tool.input_schema(), 0)?;
+                spec["strict"] = json!(true);
+            } else if model_supports_strict {
+                spec["strict"] = json!(false);
+            }
+        }
         specifications.push(json!({"toolSpec": spec}));
         specifications.extend(cache_point(tool.annotations())?);
     }
@@ -508,6 +572,66 @@ fn tool_config(tools: &[ToolSpec], choice: Option<&ToolChoice>) -> Result<Option
         config["toolChoice"] = choice;
     }
     Ok(Some(config))
+}
+
+fn validate_strict_tool_schema(schema: &Value, depth: usize) -> Result<(), Error> {
+    if depth > 64 {
+        return Err(Error::invalid_input(
+            "Bedrock strict tool schema exceeds nesting depth limit",
+        ));
+    }
+    let Some(object) = schema.as_object() else {
+        return Ok(());
+    };
+    let is_object_type = object.get("type").is_some_and(|kind| {
+        kind.as_str() == Some("object")
+            || kind
+                .as_array()
+                .is_some_and(|types| types.iter().any(|entry| entry.as_str() == Some("object")))
+    });
+    if (is_object_type || object.contains_key("properties"))
+        && object.get("additionalProperties").and_then(Value::as_bool) != Some(false)
+    {
+        return Err(Error::invalid_input(
+            "Bedrock strict tool schemas require additionalProperties: false on every object",
+        ));
+    }
+    for (key, value) in object {
+        match key.as_str() {
+            "properties" | "patternProperties" | "$defs" | "definitions" | "dependentSchemas" => {
+                if let Some(children) = value.as_object() {
+                    for child in children.values() {
+                        validate_strict_tool_schema(child, depth + 1)?;
+                    }
+                }
+            }
+            "allOf" | "anyOf" | "oneOf" | "prefixItems" => {
+                if let Some(children) = value.as_array() {
+                    for child in children {
+                        validate_strict_tool_schema(child, depth + 1)?;
+                    }
+                }
+            }
+            "items" if value.is_array() => {
+                if let Some(children) = value.as_array() {
+                    for child in children {
+                        validate_strict_tool_schema(child, depth + 1)?;
+                    }
+                }
+            }
+            "items"
+            | "contains"
+            | "not"
+            | "if"
+            | "then"
+            | "else"
+            | "propertyNames"
+            | "unevaluatedItems"
+            | "unevaluatedProperties" => validate_strict_tool_schema(value, depth + 1)?,
+            _ => {}
+        }
+    }
+    Ok(())
 }
 
 #[cfg(test)]
@@ -556,6 +680,7 @@ mod tests {
                 LanguageRequest::new(vec![Message::user("first"), history, Message::user("next")]);
             let (body, warnings) = encode(
                 target.descriptor(),
+                target.model_family(),
                 request,
                 BedrockConverseOptions::default(),
                 false,

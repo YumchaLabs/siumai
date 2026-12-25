@@ -33,6 +33,8 @@ pub struct McpToolDefinition {
     exposed_name: String,
     description: Option<String>,
     input_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    output_schema: Option<Value>,
     native_definition: Value,
     revision: Arc<str>,
 }
@@ -51,6 +53,14 @@ impl std::fmt::Debug for McpToolDefinition {
                 "input_schema_bytes",
                 &serde_json::to_vec(&self.input_schema)
                     .ok()
+                    .map(|bytes| bytes.len()),
+            )
+            .field(
+                "output_schema_bytes",
+                &self
+                    .output_schema
+                    .as_ref()
+                    .and_then(|schema| serde_json::to_vec(schema).ok())
                     .map(|bytes| bytes.len()),
             )
             .field(
@@ -79,6 +89,11 @@ impl McpToolDefinition {
 
     pub fn input_schema(&self) -> &Value {
         &self.input_schema
+    }
+
+    /// Inspect the optional JSON Schema describing the tool's structured output.
+    pub fn output_schema(&self) -> Option<&Value> {
+        self.output_schema.as_ref()
     }
 
     /// Inspect the original MCP declaration without treating its annotations as policy.
@@ -148,6 +163,9 @@ impl McpToolCatalog {
                 None => remote_name.clone(),
             };
             let input_schema = Value::Object((*tool.input_schema).clone());
+            let output_schema = tool
+                .output_schema
+                .map(|schema| Value::Object((*schema).clone()));
             let revision = format!(
                 "mcp-definition-v2:{}",
                 siumai_runtime::tool::canonical_arguments_digest(&native_definition)
@@ -157,6 +175,7 @@ impl McpToolCatalog {
                 exposed_name,
                 description: tool.description.map(|value| value.to_string()),
                 input_schema,
+                output_schema,
                 native_definition,
                 revision: revision.into(),
             });
@@ -263,18 +282,21 @@ mod tests {
             exposed_name: "exposed-name-canary".to_string(),
             description: Some("description-canary".to_string()),
             input_schema: json!({"secret": "schema-canary"}),
+            output_schema: Some(json!({"secret": "output-schema-canary"})),
             native_definition: json!({"authorization": "native-canary"}),
             revision: Arc::from("revision-canary"),
         };
 
         let debug = format!("{definition:?}");
         assert!(debug.contains("remote_name_bytes"));
+        assert!(debug.contains("output_schema_bytes"));
         assert!(debug.contains("native_definition_bytes"));
         for canary in [
             "remote-name-canary",
             "exposed-name-canary",
             "description-canary",
             "schema-canary",
+            "output-schema-canary",
             "native-canary",
             "revision-canary",
         ] {

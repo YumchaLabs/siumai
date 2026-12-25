@@ -10,6 +10,7 @@ pub use siumai_registry::{
 
 /// A configured provider that exposes one recommended Registry registration.
 pub trait ProviderRegistrationSource {
+    /// Produce the provider's recommended [`ProviderRegistration`] for local routing.
     fn provider_registration(&self) -> Result<ProviderRegistration, RegisterProviderError>;
 }
 
@@ -52,6 +53,7 @@ impl From<RegistryBuildError> for RegisterProviderError {
 
 /// Ergonomic facade integration for configured providers.
 pub trait RegistryBuilderExt {
+    /// Register a configured provider under the given caller-chosen `route` name.
     fn register_provider<S>(
         &mut self,
         route: impl AsRef<str>,

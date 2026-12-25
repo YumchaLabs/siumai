@@ -4,12 +4,15 @@ use serde::{Deserialize, Serialize};
 use serde_json::{Value, json};
 use siumai_core::{
     ContentAnnotationTarget, ContentPart, Error, MediaPart, MessagePart, ToolOutcome, ToolResult,
-    TypedProviderAnnotation,
+    ToolResultPart, TypedProviderAnnotation,
 };
 
 use crate::BEDROCK_CONVERSE_API_MODE_ID;
 
-use super::{media, response::valid_tool_id};
+use super::{
+    media::{self, DocumentNameRegistry},
+    response::valid_tool_id,
+};
 
 const MAX_RESULT_BLOCKS: usize = 64;
 
@@ -62,8 +65,10 @@ impl BedrockToolResultContent {
                 Self::Text(text) => json!({"text": text}),
                 Self::Json(value) => json!({"json": value}),
                 Self::Image(media) => {
-                    let (mut wire, source) = media::plan_image(&media)?;
-                    source.encode(&mut wire);
+                    let (mut wire, source) = media::plan_image(&media, None)?;
+                    if let Some(source) = source {
+                        source.encode(&mut wire);
+                    }
                     wire
                 }
             });
@@ -87,7 +92,11 @@ impl BedrockToolResultContent {
     }
 }
 
-pub(super) fn encode(result: &ToolResult, part: &MessagePart) -> Result<Value, Error> {
+pub(super) fn encode(
+    result: &ToolResult,
+    part: &MessagePart,
+    document_names: &mut DocumentNameRegistry,
+) -> Result<Value, Error> {
     if !valid_tool_id(&result.call_id) {
         return Err(Error::invalid_input("invalid Bedrock tool result ID"));
     }
@@ -114,6 +123,40 @@ pub(super) fn encode(result: &ToolResult, part: &MessagePart) -> Result<Value, E
             return Err(Error::invalid_input(
                 "native Bedrock tool blocks require a successful result",
             ));
+        }
+        ToolOutcome::Parts { parts } => {
+            if parts.is_empty() || parts.len() > MAX_RESULT_BLOCKS {
+                return Err(Error::invalid_input(
+                    "Bedrock multimodal tool result requires 1 to 64 content parts",
+                ));
+            }
+            let mut blocks = Vec::with_capacity(parts.len());
+            for item in parts {
+                blocks.push(match item {
+                    ToolResultPart::Text { text } => json!({"text": text}),
+                    ToolResultPart::Json { value } => json!({"json": value}),
+                    ToolResultPart::Media(media) => {
+                        let (mut wire, inline) = if media::image_format(&media.media_type).is_some()
+                        {
+                            media::plan_image(media, None)?
+                        } else if media::video_format(&media.media_type).is_some() {
+                            media::plan_video(media, None)?
+                        } else {
+                            media::plan_document(media, false, None, document_names)?
+                        };
+                        if let Some(inline) = inline {
+                            inline.encode(&mut wire);
+                        }
+                        wire
+                    }
+                    _ => {
+                        return Err(Error::unsupported(
+                            "unsupported Bedrock tool result content part",
+                        ));
+                    }
+                });
+            }
+            (None, Value::Array(blocks))
         }
         ToolOutcome::ExecutionFailed { message, .. } => (Some("error"), json!([{"text": message}])),
         ToolOutcome::Denied { reason } | ToolOutcome::Cancelled { reason } => {

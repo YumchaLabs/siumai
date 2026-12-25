@@ -39,10 +39,52 @@ use crate::volcengine::video::{ArkVideoModel, ArkVideoTasks};
 
 const OFFICIAL_ORIGIN: &str = "https://ark.cn-beijing.volces.com";
 const OFFICIAL_REPLAY_DOMAIN: &str = "volcengine-ark-cn-beijing";
+const BYTEPLUS_SOUTHEAST_BASE_URL: &str = "https://ark.ap-southeast.bytepluses.com/api/v3";
+const BYTEPLUS_SOUTHEAST_ORIGIN: &str = "https://ark.ap-southeast.bytepluses.com";
+const BYTEPLUS_SOUTHEAST_REPLAY_DOMAIN: &str = "volcengine-byteplus-ap-southeast";
 const ARK_IMAGE_PROTOCOL: &str = "ark-images";
 const IMAGE_SOURCE: &str = "https://api.volcengine.com/api-docs/view?action=ImageGenerations&serviceCode=ark&version=2024-01-01";
 const VIDEO_SOURCE: &str = "https://api.volcengine.com/api-docs/view?action=CreateContentsGenerationsTasks&serviceCode=ark&version=2024-01-01";
 const MEDIA_VERIFIED_ON: &str = "2026-08-08";
+
+/// Official Volcengine ARK and BytePlus ModelArk regional endpoints.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
+#[non_exhaustive]
+pub enum VolcengineRegion {
+    /// China (Beijing): `https://ark.cn-beijing.volces.com/api/v3` (default).
+    #[default]
+    ChinaBeijing,
+    /// BytePlus ModelArk Asia-Pacific Southeast (Singapore):
+    /// `https://ark.ap-southeast.bytepluses.com/api/v3`.
+    BytePlusSoutheast,
+}
+
+impl VolcengineRegion {
+    pub const fn base_url(self) -> &'static str {
+        match self {
+            Self::ChinaBeijing => DEFAULT_BASE_URL,
+            Self::BytePlusSoutheast => BYTEPLUS_SOUTHEAST_BASE_URL,
+        }
+    }
+
+    pub const fn origin(self) -> &'static str {
+        match self {
+            Self::ChinaBeijing => OFFICIAL_ORIGIN,
+            Self::BytePlusSoutheast => BYTEPLUS_SOUTHEAST_ORIGIN,
+        }
+    }
+
+    const fn replay_domain_id(self) -> &'static str {
+        match self {
+            Self::ChinaBeijing => OFFICIAL_REPLAY_DOMAIN,
+            Self::BytePlusSoutheast => BYTEPLUS_SOUTHEAST_REPLAY_DOMAIN,
+        }
+    }
+
+    fn official_endpoint(self) -> Result<EndpointConfig, EndpointError> {
+        EndpointConfig::official(self.base_url(), OfficialOrigin::new(self.origin())?)
+    }
+}
 
 /// Public Volcengine ARK language API selection.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Hash)]
@@ -241,6 +283,7 @@ pub struct VolcengineProviderBuilder {
     credential: VolcengineCredential,
     endpoint: Result<EndpointConfig, EndpointError>,
     provider_selected_endpoint: bool,
+    official_replay_domain: &'static str,
     replay_domain: Option<ReplayDomain>,
     http_transport_settings: ProviderHttpTransportSettings,
     chat_defaults: ArkChatOptions,
@@ -250,16 +293,26 @@ pub struct VolcengineProviderBuilder {
 
 impl VolcengineProviderBuilder {
     fn new(credential: VolcengineCredential) -> Self {
+        let region = VolcengineRegion::default();
         Self {
             credential,
-            endpoint: official_endpoint(),
+            endpoint: region.official_endpoint(),
             provider_selected_endpoint: true,
+            official_replay_domain: region.replay_domain_id(),
             replay_domain: None,
             http_transport_settings: ProviderHttpTransportSettings::default(),
             chat_defaults: ArkChatOptions::default(),
             responses_defaults: ArkResponsesOptions::default(),
             image_defaults: ArkImageOptions::default(),
         }
+    }
+
+    /// Select an official Volcengine ARK or BytePlus ModelArk regional endpoint.
+    pub fn with_region(mut self, region: VolcengineRegion) -> Self {
+        self.endpoint = region.official_endpoint();
+        self.provider_selected_endpoint = true;
+        self.official_replay_domain = region.replay_domain_id();
+        self
     }
 
     /// Replace the provider-owned endpoint with a caller-controlled endpoint.
@@ -317,7 +370,7 @@ impl VolcengineProviderBuilder {
         let replay_domain = resolve_replay_domain(
             self.replay_domain,
             verified_endpoint,
-            OFFICIAL_REPLAY_DOMAIN,
+            self.official_replay_domain,
             VolcengineConfigError::CustomEndpointRequiresReplayDomain,
             VolcengineConfigError::ReplayAudienceMismatch,
         )?;
@@ -435,10 +488,6 @@ impl fmt::Debug for VolcengineLanguageModel {
             .field("descriptor", self.descriptor())
             .finish()
     }
-}
-
-fn official_endpoint() -> Result<EndpointConfig, EndpointError> {
-    EndpointConfig::official(DEFAULT_BASE_URL, OfficialOrigin::new(OFFICIAL_ORIGIN)?)
 }
 
 fn image_provider_scope(replay_domain: ReplayDomain) -> Result<ProviderScope, InvalidId> {

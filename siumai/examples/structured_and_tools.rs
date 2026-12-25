@@ -1,14 +1,12 @@
 //! Combine a callable tool, an agent, and typed structured output.
 //!
-//! Run with `OPENAI_API_KEY=... cargo run --example structured_and_tools --no-default-features --features openai,macros`.
+//! Run with `OPENAI_API_KEY=... cargo run -p siumai --example structured_and_tools --no-default-features --features openai,runtime,json-schema,macros`.
 
 #![deny(unsafe_code)]
 
 use schemars::JsonSchema;
 use serde::Deserialize;
-use serde_json::Value;
 use siumai::prelude::*;
-use siumai::runtime::{SchemaValidationError, schema_for};
 
 /// Look up the current weather for a city.
 #[siumai::tool(read_only)]
@@ -30,20 +28,11 @@ struct TravelAdvice {
 
 #[tokio::main]
 async fn main() -> Result<(), Box<dyn std::error::Error>> {
-    let output = Output::<TravelAdvice>::with_schema(
-        "travel_advice",
-        schema_for::<TravelAdvice>(),
-        |_: &Value, value: &Value| {
-            TravelAdvice::deserialize(value)
-                .map(|_| ())
-                .map_err(|_| SchemaValidationError::new("expected a travel advice object"))
-        },
-    );
-    let agent = Agent::builder(openai("gpt-5"))
+    let agent = Agent::builder(openai(openai::models::GPT_6_2_SOL))
         .instructions("Check the weather tool before making packing recommendations.")
         .tool(get_weather_tool())
         .max_steps(5)
-        .output(output.repair_once())
+        .output(Output::object::<TravelAdvice>().repair_once())
         .build()?;
 
     let advice = agent

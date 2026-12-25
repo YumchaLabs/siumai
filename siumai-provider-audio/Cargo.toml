@@ -8,32 +8,45 @@ description = "Native Deepgram and ElevenLabs audio providers for Siumai"
 license.workspace = true
 repository.workspace = true
 documentation = "https://docs.rs/siumai-provider-audio"
+readme = "README.md"
 keywords = ["ai", "audio", "deepgram", "elevenlabs"]
 categories = ["api-bindings"]
 
 [package.metadata.docs.rs]
 all-features = true
+rustdoc-args = ["--cfg", "docsrs"]
 
 [features]
 default = []
 deepgram = ["dep:siumai-core", "dep:siumai-transport", "dep:siumai-compat-core", "dep:async-trait", "dep:http", "dep:secrecy", "dep:serde", "dep:serde_json", "dep:thiserror", "dep:url"]
 elevenlabs = ["dep:siumai-core", "dep:siumai-transport", "dep:siumai-compat-core", "dep:async-trait", "dep:http", "dep:jiff", "dep:secrecy", "dep:serde", "dep:serde_json", "dep:thiserror"]
-all-audio = ["deepgram", "elevenlabs"]
+streaming = ["siumai-transport?/websocket", "dep:async-stream", "dep:base64", "dep:bytes", "dep:futures-util", "dep:tokio", "dep:url"]
+deepgram-streaming = ["deepgram", "streaming"]
+elevenlabs-streaming = ["elevenlabs", "streaming"]
+all-audio = ["deepgram", "elevenlabs", "streaming"]
 
 [dependencies]
 siumai-core = { workspace = true, optional = true }
 siumai-transport = { workspace = true, optional = true }
 siumai-compat-core = { workspace = true, optional = true, features = ["support"] }
+async-stream = { workspace = true, optional = true }
 async-trait = { workspace = true, optional = true }
+base64 = { workspace = true, optional = true }
+bytes = { workspace = true, optional = true }
+futures-util = { workspace = true, optional = true }
 http = { workspace = true, optional = true }
 jiff = { workspace = true, optional = true }
 secrecy = { workspace = true, optional = true }
 serde = { workspace = true, optional = true }
 serde_json = { workspace = true, optional = true }
 thiserror = { workspace = true, optional = true }
+tokio = { workspace = true, optional = true }
 url = { workspace = true, optional = true }
 
 [dev-dependencies]
+base64.workspace = true
 bytes.workspace = true
+futures-util.workspace = true
 tokio.workspace = true
+tokio-tungstenite.workspace = true
 wiremock.workspace = true

@@ -62,6 +62,53 @@ impl ThinkingDisplay {
     }
 }
 
+/// Behavior when replayed thinking blocks no longer match the current prompt prefix.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(rename_all = "snake_case")]
+#[non_exhaustive]
+pub enum ThinkingPrefixMismatchBehavior {
+    /// Drop mismatched historical thinking blocks instead of failing the request.
+    DropBlock,
+    /// Reject the request when replayed thinking blocks mismatch the prefix.
+    Error,
+}
+
+impl ThinkingPrefixMismatchBehavior {
+    pub(crate) const fn as_wire_str(self) -> &'static str {
+        match self {
+            Self::DropBlock => "drop_block",
+            Self::Error => "error",
+        }
+    }
+}
+
+/// Thinking block-binding configuration encoded under `thinking.block_binding`.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ThinkingBlockBinding {
+    prefix_mismatch_behavior: ThinkingPrefixMismatchBehavior,
+}
+
+impl ThinkingBlockBinding {
+    pub const fn new(prefix_mismatch_behavior: ThinkingPrefixMismatchBehavior) -> Self {
+        Self {
+            prefix_mismatch_behavior,
+        }
+    }
+
+    pub const fn drop_block() -> Self {
+        Self::new(ThinkingPrefixMismatchBehavior::DropBlock)
+    }
+
+    pub const fn error() -> Self {
+        Self::new(ThinkingPrefixMismatchBehavior::Error)
+    }
+
+    pub const fn prefix_mismatch_behavior(self) -> ThinkingPrefixMismatchBehavior {
+        self.prefix_mismatch_behavior
+    }
+}
+
 /// Anthropic extended-thinking mode for one Messages request.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize, Deserialize)]
 #[serde(tag = "type", rename_all = "lowercase")]
@@ -1177,6 +1224,8 @@ pub struct ServerFallback {
     model: String,
     max_tokens: Option<u64>,
     thinking: Option<ThinkingConfig>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    thinking_block_binding: Option<ThinkingBlockBinding>,
     output_config: Option<FallbackOutputConfig>,
     speed: Option<InferenceSpeed>,
 }
@@ -1187,6 +1236,7 @@ impl ServerFallback {
             model: model.into(),
             max_tokens: None,
             thinking: None,
+            thinking_block_binding: None,
             output_config: None,
             speed: None,
         };
@@ -1213,6 +1263,10 @@ impl ServerFallback {
         self.thinking
     }
 
+    pub const fn thinking_block_binding(&self) -> Option<ThinkingBlockBinding> {
+        self.thinking_block_binding
+    }
+
     pub const fn output_config(&self) -> Option<&FallbackOutputConfig> {
         self.output_config.as_ref()
     }
@@ -1228,6 +1282,19 @@ impl ServerFallback {
 
     pub const fn with_thinking(mut self, thinking: ThinkingConfig) -> Self {
         self.thinking = Some(thinking);
+        self
+    }
+
+    pub const fn with_thinking_block_binding(mut self, binding: ThinkingBlockBinding) -> Self {
+        self.thinking_block_binding = Some(binding);
+        self
+    }
+
+    pub const fn with_thinking_prefix_mismatch_behavior(
+        mut self,
+        behavior: ThinkingPrefixMismatchBehavior,
+    ) -> Self {
+        self.thinking_block_binding = Some(ThinkingBlockBinding::new(behavior));
         self
     }
 
@@ -1264,6 +1331,11 @@ impl ServerFallback {
         )?;
         let effective_max_tokens = self.max_tokens.or(request_max_tokens);
         validate_thinking(self.thinking, effective_max_tokens, "fallbacks[].thinking")?;
+        validate_thinking_block_binding(
+            self.thinking,
+            self.thinking_block_binding,
+            "fallbacks[].thinking.block_binding",
+        )?;
         Ok(())
     }
 }
@@ -1385,6 +1457,20 @@ impl ToolCaller {
             Self::CodeExecution20260120 => "code_execution_20260120",
             Self::CodeExecution20260521 => "code_execution_20260521",
         }
+    }
+
+    pub fn from_wire_str(value: &str) -> Option<Self> {
+        match value {
+            "direct" => Some(Self::Direct),
+            "code_execution_20250825" => Some(Self::CodeExecution20250825),
+            "code_execution_20260120" => Some(Self::CodeExecution20260120),
+            "code_execution_20260521" => Some(Self::CodeExecution20260521),
+            _ => None,
+        }
+    }
+
+    pub const fn requires_tool_id(self) -> bool {
+        !matches!(self, Self::Direct)
     }
 }
 
@@ -2199,6 +2285,7 @@ impl MessagesMetadata {
 pub struct MessagesTokenCountOptions {
     pub(crate) cache_control: Option<CacheControl>,
     pub(crate) thinking: Option<ThinkingConfig>,
+    pub(crate) thinking_block_binding: Option<ThinkingBlockBinding>,
     pub(crate) output_effort: Option<OutputEffort>,
     pub(crate) task_budget: Option<TokenTaskBudget>,
     pub(crate) speed: Option<InferenceSpeed>,
@@ -2211,6 +2298,7 @@ impl MessagesTokenCountOptions {
         Self {
             cache_control: None,
             thinking: None,
+            thinking_block_binding: None,
             output_effort: None,
             task_budget: None,
             speed: None,
@@ -2225,6 +2313,10 @@ impl MessagesTokenCountOptions {
 
     pub const fn thinking(&self) -> Option<ThinkingConfig> {
         self.thinking
+    }
+
+    pub const fn thinking_block_binding(&self) -> Option<ThinkingBlockBinding> {
+        self.thinking_block_binding
     }
 
     pub const fn output_effort(&self) -> Option<OutputEffort> {
@@ -2257,6 +2349,19 @@ impl MessagesTokenCountOptions {
         self
     }
 
+    pub const fn with_thinking_block_binding(mut self, binding: ThinkingBlockBinding) -> Self {
+        self.thinking_block_binding = Some(binding);
+        self
+    }
+
+    pub const fn with_thinking_prefix_mismatch_behavior(
+        mut self,
+        behavior: ThinkingPrefixMismatchBehavior,
+    ) -> Self {
+        self.thinking_block_binding = Some(ThinkingBlockBinding::new(behavior));
+        self
+    }
+
     pub const fn with_output_effort(mut self, output_effort: OutputEffort) -> Self {
         self.output_effort = Some(output_effort);
         self
@@ -2284,6 +2389,11 @@ impl MessagesTokenCountOptions {
 
     pub fn validate(&self, request: &LanguageRequest) -> Result<(), MessagesCodecError> {
         validate_thinking(self.thinking, None, "thinking")?;
+        validate_thinking_block_binding(
+            self.thinking,
+            self.thinking_block_binding,
+            "thinking.block_binding",
+        )?;
         if let Some(task_budget) = self.task_budget {
             task_budget.validate()?;
         }
@@ -2307,10 +2417,12 @@ pub struct MessagesRequestOptions {
     pub(crate) stream: bool,
     pub(crate) metadata: Option<MessagesMetadata>,
     pub(crate) thinking: Option<ThinkingConfig>,
+    pub(crate) thinking_block_binding: Option<ThinkingBlockBinding>,
     pub(crate) output_effort: Option<OutputEffort>,
     pub(crate) task_budget: Option<TokenTaskBudget>,
     pub(crate) fallbacks: Option<ServerFallbacks>,
     pub(crate) top_k: Option<u64>,
+    pub(crate) disable_parallel_tool_use: Option<bool>,
     pub(crate) service_tier: Option<MessagesServiceTierPreference>,
     pub(crate) cache_control: Option<CacheControl>,
     pub(crate) speed: Option<InferenceSpeed>,
@@ -2329,10 +2441,15 @@ impl fmt::Debug for MessagesRequestOptions {
             .field("stream", &self.stream)
             .field("has_metadata", &self.metadata.is_some())
             .field("has_thinking", &self.thinking.is_some())
+            .field(
+                "has_thinking_block_binding",
+                &self.thinking_block_binding.is_some(),
+            )
             .field("has_output_effort", &self.output_effort.is_some())
             .field("has_task_budget", &self.task_budget.is_some())
             .field("has_fallbacks", &self.fallbacks.is_some())
             .field("has_top_k", &self.top_k.is_some())
+            .field("disable_parallel_tool_use", &self.disable_parallel_tool_use)
             .field("has_service_tier", &self.service_tier.is_some())
             .field("has_cache_control", &self.cache_control.is_some())
             .field("has_speed", &self.speed.is_some())
@@ -2366,6 +2483,10 @@ impl MessagesRequestOptions {
         self.thinking
     }
 
+    pub const fn thinking_block_binding(&self) -> Option<ThinkingBlockBinding> {
+        self.thinking_block_binding
+    }
+
     pub const fn output_effort(&self) -> Option<OutputEffort> {
         self.output_effort
     }
@@ -2380,6 +2501,10 @@ impl MessagesRequestOptions {
 
     pub const fn top_k(&self) -> Option<u64> {
         self.top_k
+    }
+
+    pub const fn disable_parallel_tool_use(&self) -> Option<bool> {
+        self.disable_parallel_tool_use
     }
 
     pub const fn service_tier(&self) -> Option<MessagesServiceTierPreference> {
@@ -2424,6 +2549,19 @@ impl MessagesRequestOptions {
         self
     }
 
+    pub const fn with_thinking_block_binding(mut self, binding: ThinkingBlockBinding) -> Self {
+        self.thinking_block_binding = Some(binding);
+        self
+    }
+
+    pub const fn with_thinking_prefix_mismatch_behavior(
+        mut self,
+        behavior: ThinkingPrefixMismatchBehavior,
+    ) -> Self {
+        self.thinking_block_binding = Some(ThinkingBlockBinding::new(behavior));
+        self
+    }
+
     pub const fn with_output_effort(mut self, effort: OutputEffort) -> Self {
         self.output_effort = Some(effort);
         self
@@ -2441,6 +2579,11 @@ impl MessagesRequestOptions {
 
     pub const fn with_top_k(mut self, top_k: u64) -> Self {
         self.top_k = Some(top_k);
+        self
+    }
+
+    pub const fn with_disable_parallel_tool_use(mut self, disable: bool) -> Self {
+        self.disable_parallel_tool_use = Some(disable);
         self
     }
 
@@ -2561,8 +2704,51 @@ impl MessagesRequestOptions {
         {
             validate_compaction_option(compaction)?;
         }
+        if self.thinking_block_binding.is_some()
+            && self.extra.contains_key("thinking_block_binding")
+        {
+            return Err(MessagesCodecError::ProtectedOptionField {
+                path: "thinking_block_binding".to_string(),
+            });
+        }
+        if let Some(binding) = self
+            .extra
+            .get("thinking_block_binding")
+            .filter(|value| !value.is_null())
+        {
+            serde_json::from_value::<ThinkingBlockBinding>(binding.clone()).map_err(|_| {
+                MessagesCodecError::InvalidOption {
+                    field: "thinking.block_binding",
+                    reason: "must contain a valid prefix_mismatch_behavior",
+                }
+            })?;
+        }
+        let effective_binding = self.resolved_thinking_block_binding()?;
+        validate_thinking_block_binding(
+            self.thinking,
+            effective_binding,
+            "thinking.block_binding",
+        )?;
+        if self.disable_parallel_tool_use.is_some()
+            && self.extra.contains_key("disable_parallel_tool_use")
+        {
+            return Err(MessagesCodecError::ProtectedOptionField {
+                path: "disable_parallel_tool_use".to_string(),
+            });
+        }
+        if let Some(value) = self
+            .extra
+            .get("disable_parallel_tool_use")
+            .filter(|value| !value.is_null())
+            && !value.is_boolean()
+        {
+            return Err(MessagesCodecError::InvalidOption {
+                field: "tool_choice.disable_parallel_tool_use",
+                reason: "must be a boolean",
+            });
+        }
         validate_mcp_servers(self.mcp_servers.as_deref())?;
-        if self.top_k == Some(0) {
+        if self.top_k == Some(0) || request.generation.top_k == Some(0) {
             return Err(MessagesCodecError::InvalidOption {
                 field: "top_k",
                 reason: "must be greater than zero",
@@ -2575,6 +2761,44 @@ impl MessagesRequestOptions {
             });
         }
         validate_extra(&self.extra)
+    }
+
+    pub(crate) fn resolved_thinking_block_binding(
+        &self,
+    ) -> Result<Option<ThinkingBlockBinding>, MessagesCodecError> {
+        if let Some(binding) = self.thinking_block_binding {
+            return Ok(Some(binding));
+        }
+        self.extra
+            .get("thinking_block_binding")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                serde_json::from_value::<ThinkingBlockBinding>(value.clone()).map_err(|_| {
+                    MessagesCodecError::InvalidOption {
+                        field: "thinking.block_binding",
+                        reason: "must contain a valid prefix_mismatch_behavior",
+                    }
+                })
+            })
+            .transpose()
+    }
+
+    pub(crate) fn resolved_disable_parallel_tool_use(
+        &self,
+    ) -> Result<Option<bool>, MessagesCodecError> {
+        if let Some(disable) = self.disable_parallel_tool_use {
+            return Ok(Some(disable));
+        }
+        self.extra
+            .get("disable_parallel_tool_use")
+            .filter(|value| !value.is_null())
+            .map(|value| {
+                value.as_bool().ok_or(MessagesCodecError::InvalidOption {
+                    field: "tool_choice.disable_parallel_tool_use",
+                    reason: "must be a boolean",
+                })
+            })
+            .transpose()
     }
 }
 
@@ -2612,6 +2836,25 @@ fn validate_thinking(
                 reason: "enabled thinking budget must be less than max_tokens",
             });
         }
+    }
+    Ok(())
+}
+
+fn validate_thinking_block_binding(
+    thinking: Option<ThinkingConfig>,
+    block_binding: Option<ThinkingBlockBinding>,
+    field: &'static str,
+) -> Result<(), MessagesCodecError> {
+    if block_binding.is_some()
+        && !matches!(
+            thinking,
+            Some(ThinkingConfig::Enabled { .. } | ThinkingConfig::Adaptive { .. })
+        )
+    {
+        return Err(MessagesCodecError::InvalidOption {
+            field,
+            reason: "requires enabled or adaptive thinking",
+        });
     }
     Ok(())
 }

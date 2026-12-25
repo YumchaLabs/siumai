@@ -179,10 +179,7 @@ async fn bearer_targets_the_encoded_arn_and_provider_errors_stay_redacted() {
         .unwrap();
     let model = provider.language(arn).unwrap();
     let error = model
-        .generate(
-            prompt(),
-            CallOptions::default().with_max_attempts(5).unwrap(),
-        )
+        .generate(prompt(), CallOptions::default().without_retry())
         .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::RateLimited);
@@ -323,18 +320,48 @@ async fn sigv4_source_refreshes_the_rejected_revision_only_for_replay_safe_calls
         .expect(1)
         .mount(&server)
         .await;
-    let provider = custom_builder(&server, "fixture-no-replay")
+    Mock::given(path("/model/future.conversation/converse"))
+        .and(header("x-amz-security-token", "fixture-token-second"))
+        .respond_with(converse::text_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+    let provider = custom_builder(&server, "fixture-pre-exec-refresh")
         .with_credential(BedrockCredential::sigv4_provider(source.clone()))
         .build()
         .unwrap();
-    let error = provider
+    // v0.13.0 pre-execution retries permit one credential refresh on ExpiredTokenException
+    let refreshed = provider
         .language("future.conversation")
         .unwrap()
         .generate(prompt(), CallOptions::default())
         .await
+        .unwrap();
+    assert_eq!(refreshed.output_text().as_deref(), Some("fixture answer"));
+    assert_eq!(source.0.load(Ordering::SeqCst), 2);
+
+    // Explicit without_retry() forbids refreshing even pre-execution rejections
+    let no_retry_source = Arc::new(RotatingSource(AtomicUsize::new(0)));
+    Mock::given(path("/model/future.no-retry/converse"))
+        .and(header("x-amz-security-token", "fixture-token-first"))
+        .respond_with(
+            ResponseTemplate::new(403).insert_header("x-amzn-errortype", "ExpiredTokenException"),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+    let no_retry_provider = custom_builder(&server, "fixture-no-replay")
+        .with_credential(BedrockCredential::sigv4_provider(no_retry_source.clone()))
+        .build()
+        .unwrap();
+    let error = no_retry_provider
+        .language("future.no-retry")
+        .unwrap()
+        .generate(prompt(), CallOptions::default().without_retry())
+        .await
         .unwrap_err();
     assert_eq!(error.kind(), ErrorKind::Authentication);
-    assert_eq!(source.0.load(Ordering::SeqCst), 1);
+    assert_eq!(no_retry_source.0.load(Ordering::SeqCst), 1);
 }
 
 #[tokio::test]

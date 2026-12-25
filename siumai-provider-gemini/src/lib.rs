@@ -1,4 +1,28 @@
-//! Product-level Google Gemini provider for Siumai.
+//! Native Google Gemini provider integration for Siumai.
+//!
+//! `siumai-provider-gemini` owns Google Gemini authentication, official endpoint policy, model
+//! handles across both the modern Interactions API and the classic Generate Content API, typed
+//! provider options, and Gemini-native resource clients.
+//!
+//! # Primary Entry Points
+//!
+//! - [`GeminiProvider`] / [`GeminiProviderBuilder`] — synchronous, network-free provider setup via
+//!   [`GeminiProvider::from_env`] or [`GeminiProvider::builder`] with [`GeminiCredential`].
+//! - **Language models**: [`GeminiProvider::language`] and [`GeminiProvider::interactions`] target
+//!   the modern Interactions API ([`GeminiLanguageModel`], [`GeminiInteractionsOptions`]), while
+//!   [`GeminiProvider::generate_content`] targets classic Generate Content
+//!   ([`GeminiGenerateContentModel`], [`GeminiGenerateContentOptions`]).
+//! - **Multimodal & media families**: [`GeminiEmbeddingModel`], [`GeminiMultimodalEmbeddingModel`],
+//!   [`GeminiImageModel`], [`GeminiSpeechModel`], and [`GeminiVideoModel`] (backed by Veo).
+//! - **Native resources**: [`GeminiProvider::files`] ([`GeminiFiles`]),
+//!   [`GeminiProvider::cached_contents`] ([`GeminiCachedContents`]), [`GeminiProvider::veo`]
+//!   ([`GeminiVeo`]), and [`GeminiProvider::models`] ([`GeminiModels`]).
+//!
+//! # Optional Features
+//!
+//! - `vertex` — enables the `vertex` module (`VertexGeminiProvider`, `VertexGeminiProviderBuilder`,
+//!   Google bearer authentication, regional/global Vertex endpoints, and Vertex-specific Generate
+//!   Content, Imagen, embedding, and Veo options).
 #![deny(unsafe_code)]
 
 mod cached_contents;
@@ -42,7 +66,8 @@ pub use embedding::{
 };
 pub use files::{
     GeminiDownloadUri, GeminiFile, GeminiFileListQuery, GeminiFileName, GeminiFileNameError,
-    GeminiFilePage, GeminiFileProcessingError, GeminiFileSource, GeminiFileState, GeminiFiles,
+    GeminiFilePage, GeminiFilePollOptions, GeminiFileProcessingError, GeminiFileSource,
+    GeminiFileState, GeminiFileUploadRequest, GeminiFiles,
 };
 pub use generate_content::{
     GEMINI_GENERATE_CONTENT_API_MODE_ID, GeminiGenerateContentCacheControl,
@@ -73,9 +98,10 @@ pub use multimodal_embedding::{
 };
 pub use options::{
     GeminiImageAspectRatio, GeminiImageOptions, GeminiImageSize, GeminiInteractionStorage,
-    GeminiInteractionsControls, GeminiInteractionsHostedTool, GeminiInteractionsOptions,
-    GeminiInteractionsSearchType, GeminiInteractionsServiceTier, GeminiInteractionsVideoProcessing,
-    GeminiInteractionsVideoProcessingMode, GeminiThinkingLevel, GeminiThinkingSummaries,
+    GeminiInteractionsControls, GeminiInteractionsHostedTool, GeminiInteractionsMcpServerTool,
+    GeminiInteractionsOptions, GeminiInteractionsSearchType, GeminiInteractionsServiceTier,
+    GeminiInteractionsVideoProcessing, GeminiInteractionsVideoProcessingMode, GeminiThinkingLevel,
+    GeminiThinkingSummaries,
 };
 pub use profile::{GeminiProfile, GeminiProfileError};
 pub use provider::{GeminiConfigError, GeminiCredential, GeminiProvider, GeminiProviderBuilder};

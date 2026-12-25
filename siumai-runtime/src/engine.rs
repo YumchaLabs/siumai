@@ -18,6 +18,7 @@ use siumai_core::{
     ModelDescriptor, PartialLanguageOutput, ToolResult, Usage,
 };
 use tokio::sync::mpsc;
+use tracing::Instrument;
 
 use crate::call::CancelOnDrop;
 use crate::output::permits_local_tools;
@@ -60,6 +61,7 @@ pub(crate) struct RunEngine<T> {
     repair: Option<RepairStep>,
     events: Events,
     local_call_ids: BTreeSet<String>,
+    run_span: tracing::Span,
 }
 
 impl<T> RunEngine<T> {
@@ -95,6 +97,17 @@ impl<T> RunEngine<T> {
             ..RunReport::default()
         };
         let local_call_ids = local_history_ids(&report.messages).collect();
+        let mode_label = match mode {
+            RunMode::Generate => "generate",
+            RunMode::Stream => "stream",
+        };
+        let run_span = tracing::info_span!(
+            "siumai.agent.run",
+            provider = %model.provider_id(),
+            model = %model.model_id(),
+            mode = mode_label,
+            status = tracing::field::Empty,
+        );
         Ok(Self {
             config,
             output,
@@ -112,6 +125,7 @@ impl<T> RunEngine<T> {
             repair: None,
             events: Events::default(),
             local_call_ids,
+            run_span,
         })
     }
 
@@ -259,6 +273,7 @@ struct ModelStep {
     projected_transcript: Option<Vec<Message>>,
     provider_pending: usize,
     repair_defaults: Option<RepairDefaults>,
+    step_span: tracing::Span,
 }
 
 struct RepairDefaults {
@@ -298,22 +313,30 @@ enum Settlement<T> {
 
 impl<T: Send + 'static> RunEngine<T> {
     pub(crate) async fn generate(mut self) -> Result<RunOutcome<T>, Error> {
-        let initial = self
-            .start()
-            .await
-            .map(|flight| Stage::Model(Box::new(flight)));
-        self.drive(initial).await
+        let run_span = self.run_span.clone();
+        async move {
+            let initial = self
+                .start()
+                .await
+                .map(|flight| Stage::Model(Box::new(flight)));
+            self.drive(initial).await
+        }
+        .instrument(run_span)
+        .await
     }
 
     pub(crate) async fn stream(mut self) -> Result<RunStream<T>, Error> {
+        let run_span = self.run_span.clone();
         let startup = Arc::new(Mutex::new(StartupEvents::default()));
         self.events = Events::Startup(Arc::clone(&startup));
         let initial = self
             .start()
+            .instrument(run_span.clone())
             .await
             .map(|flight| Stage::Model(Box::new(flight)));
         let initial = self.events.check_startup_budget().and(initial);
         if let Err(Halt::Failed(error)) = initial {
+            run_span.record("status", "failed");
             self.notify_finish(RunStatus::Failed, "", None, Some(&error));
             return Err(error);
         }
@@ -332,8 +355,9 @@ impl<T: Send + 'static> RunEngine<T> {
         self.events = Events::Live(sender);
         let mode = self.output.mode();
         let cancellation = self.cancellation.clone();
+        let run_span = self.run_span.clone();
         RunStream::new(
-            Box::pin(self.drive(initial)),
+            Box::pin(self.drive(initial).instrument(run_span)),
             receiver,
             cancellation,
             mode,
@@ -343,8 +367,9 @@ impl<T: Send + 'static> RunEngine<T> {
     }
 
     async fn drive(mut self, initial: Result<Stage, Halt>) -> Result<RunOutcome<T>, Error> {
+        let run_span = self.run_span.clone();
         let settlement = match initial {
-            Ok(stage) => self.drive_steps(stage).await,
+            Ok(stage) => self.drive_steps(stage).instrument(run_span.clone()).await,
             Err(halt) => Err(halt),
         };
         match settlement {
@@ -353,6 +378,7 @@ impl<T: Send + 'static> RunEngine<T> {
                 text,
                 finish_reason,
             }) => {
+                run_span.record("status", "completed");
                 self.notify_finish(RunStatus::Completed, &text, None, None);
                 Ok(RunOutcome::Completed(RunResult {
                     output,
@@ -362,11 +388,13 @@ impl<T: Send + 'static> RunEngine<T> {
                 }))
             }
             Ok(Settlement::Suspended(step)) => {
+                run_span.record("status", "suspended");
                 self.notify_finish(RunStatus::Suspended, "", None, None);
                 self.events = Events::default();
                 Ok(RunOutcome::Suspended(ApprovalSuspension::new(self, step)))
             }
             Err(Halt::Stop(reason)) => {
+                run_span.record("status", "stopped");
                 self.notify_finish(RunStatus::Stopped, "", Some(&reason), None);
                 Ok(RunOutcome::Stopped(RunStopReport {
                     reason: *reason,
@@ -374,6 +402,7 @@ impl<T: Send + 'static> RunEngine<T> {
                 }))
             }
             Err(Halt::Failed(error)) => {
+                run_span.record("status", "failed");
                 self.notify_finish(RunStatus::Failed, "", None, Some(&error));
                 Err(error)
             }
@@ -384,20 +413,35 @@ impl<T: Send + 'static> RunEngine<T> {
         loop {
             match stage {
                 Stage::Model(flight) => {
-                    let (step, tools, suppressed) = self.finish_model_step(*flight).await?;
+                    let step_span = flight.step_span.clone();
+                    let (mut step, tools, suppressed) = self
+                        .finish_model_step(*flight)
+                        .instrument(step_span.clone())
+                        .await?;
                     if !suppressed
                         && permits_local_tools(&step.response)
                         && has_local_calls(&step.response)
                     {
-                        let tools = match self.plan_tools(&step.response, &tools, step.index).await
+                        let tools = match self
+                            .plan_tools(&mut step.response, &tools, step.index)
+                            .instrument(step_span.clone())
+                            .await
                         {
                             Ok(tools) => tools,
                             Err(halt) => {
+                                step_span.record(
+                                    "status",
+                                    match &halt {
+                                        Halt::Stop(_) => "stopped",
+                                        Halt::Failed(_) => "failed",
+                                    },
+                                );
                                 self.record_step(step, Vec::new()).await;
                                 return Err(halt);
                             }
                         };
                         if tools.stop.is_none() && !tools.pending.is_empty() {
+                            step_span.record("status", "suspended");
                             return Ok(Settlement::Suspended(Box::new(PendingStep {
                                 model: step,
                                 tools,
@@ -411,29 +455,42 @@ impl<T: Send + 'static> RunEngine<T> {
                         && permits_local_tools(&step.response)
                         && has_local_calls(&step.response)
                     {
+                        step_span.record("status", "failed");
                         self.record_step(step, Vec::new()).await;
                         return Err(Error::tool(
                             "model requested a local tool with tools disabled",
                         )
                         .into());
                     }
-                    if let Some(completed) = self.settle_output(step).await? {
+                    if let Some(completed) = self.settle_output(step).instrument(step_span).await? {
                         return Ok(completed);
                     }
                 }
-                Stage::Tools(step) => self.settle_tools(*step).await?,
+                Stage::Tools(step) => {
+                    let step_span = step.model.step_span.clone();
+                    self.settle_tools(*step).instrument(step_span).await?;
+                }
                 Stage::Resume {
                     mut step,
                     decisions,
                 } => {
+                    let step_span = step.model.step_span.clone();
                     if let Err(halt) = self
                         .apply_approvals(&mut step.tools, decisions, step.model.index)
+                        .instrument(step_span.clone())
                         .await
                     {
+                        step_span.record(
+                            "status",
+                            match &halt {
+                                Halt::Stop(_) => "stopped",
+                                Halt::Failed(_) => "failed",
+                            },
+                        );
                         self.record_step(step.model, Vec::new()).await;
                         return Err(halt);
                     }
-                    self.settle_tools(*step).await?;
+                    self.settle_tools(*step).instrument(step_span).await?;
                 }
             }
             stage = Stage::Model(Box::new(self.begin_step().await?));
@@ -442,6 +499,7 @@ impl<T: Send + 'static> RunEngine<T> {
 
     async fn settle_tools(&mut self, pending: PendingStep) -> Result<(), Halt> {
         let PendingStep { model, mut tools } = pending;
+        let step_span = model.step_span.clone();
         let halt = match tools.stop.take() {
             Some(reason) => Some(reason.into()),
             None => {
@@ -474,14 +532,31 @@ impl<T: Send + 'static> RunEngine<T> {
         }
         let stop = response_stop(self.predicate_matches(&model), model.provider_pending);
         self.record_step(model, results).await;
-        halt.or(stop).map_or(Ok(()), Err)
+        match halt.or(stop) {
+            None => {
+                step_span.record("status", "ok");
+                Ok(())
+            }
+            Some(halt) => {
+                step_span.record(
+                    "status",
+                    match &halt {
+                        Halt::Stop(_) => "stopped",
+                        Halt::Failed(_) => "failed",
+                    },
+                );
+                Err(halt)
+            }
+        }
     }
 
     async fn settle_output(&mut self, mut step: ModelStep) -> Result<Option<Settlement<T>>, Halt> {
+        let step_span = step.step_span.clone();
         if let Some(halt) = response_stop(self.predicate_matches(&step), step.provider_pending) {
             if !step.is_repair && step.wire.is_none() && !has_local_calls(&step.response) {
                 self.commit_assistant(&step.response, None, Vec::new());
             }
+            step_span.record("status", "stopped");
             self.record_step(step, Vec::new()).await;
             return Err(halt);
         }
@@ -531,6 +606,7 @@ impl<T: Send + 'static> RunEngine<T> {
                 }
                 Err(error) => {
                     let defaults = step.repair_defaults.take();
+                    step_span.record("status", "failed");
                     self.record_step(step, Vec::new()).await;
                     if self.output.repair_policy().allows(&error)
                         && let Some(defaults) = defaults
@@ -556,6 +632,7 @@ impl<T: Send + 'static> RunEngine<T> {
             }
             (output, text)
         };
+        step_span.record("status", "ok");
         self.record_step(step, Vec::new()).await;
         Ok(Some(Settlement::Completed {
             output,

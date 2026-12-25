@@ -15,7 +15,7 @@ use schemars::JsonSchema;
 use serde::Serialize;
 use serde::de::DeserializeOwned;
 use serde_json::Value;
-use siumai_core::{Cancellation, Error, ToolOutcome, ToolSpec};
+use siumai_core::{Cancellation, Error, ToolOutcome, ToolResultPart, ToolSpec};
 use tokio::sync::{Semaphore, mpsc};
 
 use crate::RunEvent;
@@ -153,6 +153,8 @@ pub enum ToolOutput {
     Value(Value),
     /// Plain text payload returned as a successful tool outcome.
     Text(String),
+    /// Multimodal successful tool outcome containing text, media, or JSON parts.
+    Parts(Vec<ToolResultPart>),
     /// Recoverable error message fed back to the model so it can self-correct.
     RecoverableError(String),
 }
@@ -173,6 +175,11 @@ impl ToolOutput {
         Self::Text(text.into())
     }
 
+    /// Construct a multimodal tool output from structured parts (text, media, or JSON).
+    pub fn parts(parts: Vec<ToolResultPart>) -> Self {
+        Self::Parts(parts)
+    }
+
     /// Construct a recoverable error outcome with a message intended for the model.
     ///
     /// The message can be included verbatim when the tool loop continues. Supply only text safe
@@ -187,6 +194,7 @@ impl ToolOutput {
             Self::Text(text) => ToolOutcome::Success {
                 value: Value::String(text),
             },
+            Self::Parts(parts) => ToolOutcome::Parts { parts },
             Self::RecoverableError(message) => ToolOutcome::ExecutionFailed {
                 message,
                 retryable: false,
@@ -352,6 +360,56 @@ fn local_tool_spec(
     let description = (!description.trim().is_empty()).then_some(description);
     ToolSpec::new(name, description, input_schema)
         .map_err(|error| ToolConfigFailure::invalid("invalid tool definition", error))
+}
+
+/// Produce a bounded, secret-free diagnostic for a serde argument deserialization error.
+///
+/// Redacts double-quoted string literals (which serde includes for invalid string values)
+/// while preserving structural messages such as missing field names and expected types.
+pub(crate) fn sanitize_serde_argument_error(error: &serde_json::Error) -> String {
+    sanitize_argument_diagnostic(&format!("invalid tool arguments: {error}"))
+}
+
+pub(crate) fn sanitize_argument_diagnostic(raw: &str) -> String {
+    const MAX_BYTES: usize = 512;
+    let mut sanitized = String::with_capacity(raw.len().min(MAX_BYTES));
+    let mut chars = raw.chars().peekable();
+    while let Some(ch) = chars.next() {
+        if sanitized.len() >= MAX_BYTES {
+            break;
+        }
+        if ch == '"' {
+            // Skip quoted literal contents (which may carry raw caller/model input)
+            // and replace with `<redacted>`.
+            let mut escaped = false;
+            for inner in chars.by_ref() {
+                if escaped {
+                    escaped = false;
+                } else if inner == '\\' {
+                    escaped = true;
+                } else if inner == '"' {
+                    break;
+                }
+            }
+            if sanitized.len() + "<redacted>".len() <= MAX_BYTES {
+                sanitized.push_str("<redacted>");
+            } else {
+                break;
+            }
+            continue;
+        }
+        let clean = if ch.is_control() { ' ' } else { ch };
+        if sanitized.len() + clean.len_utf8() > MAX_BYTES {
+            break;
+        }
+        sanitized.push(clean);
+    }
+    let trimmed = sanitized.trim();
+    if trimmed.is_empty() {
+        "invalid tool arguments".to_owned()
+    } else {
+        trimmed.to_owned()
+    }
 }
 
 impl fmt::Debug for Tool {
@@ -520,7 +578,7 @@ impl Tool {
                 .map_err(|err| ToolArgumentError::new(err.to_string()))?;
             serde_json::from_value::<Args>(arguments.clone())
                 .map(|_| ())
-                .map_err(|err| ToolArgumentError::new(format!("invalid tool arguments: {err}")))
+                .map_err(|err| ToolArgumentError::new(sanitize_serde_argument_error(&err)))
         };
 
         let handler = Arc::new(handler);
@@ -725,28 +783,34 @@ impl Tool {
         self
     }
 
-    /// Record strict schema adherence on the underlying binding.
+    /// Record strict schema adherence on the underlying binding and its wire [`ToolSpec`].
     pub fn with_strict(mut self, strict: bool) -> Self {
         self.inner = self.inner.map(|binding| binding.with_strict(strict));
         self
     }
 
-    /// Record model-safe argument examples on the underlying binding.
+    /// Record validated model-safe argument examples on the underlying binding and its wire [`ToolSpec`].
     pub fn with_input_examples(mut self, examples: impl IntoIterator<Item = Value>) -> Self {
-        self.inner = self
-            .inner
-            .map(|binding| binding.with_input_examples(examples));
+        let examples: Vec<Value> = examples.into_iter().collect();
+        self.inner = self.inner.and_then(|binding| {
+            binding
+                .with_input_examples(examples)
+                .map_err(|error| ToolConfigFailure::invalid("invalid tool input examples", error))
+        });
         self
     }
 
-    /// Record opaque caller labels on the underlying binding.
+    /// Record validated caller labels on the underlying binding and its wire [`ToolSpec`].
     pub fn with_allowed_callers(
         mut self,
         callers: impl IntoIterator<Item = impl Into<String>>,
     ) -> Self {
-        self.inner = self
-            .inner
-            .map(|binding| binding.with_allowed_callers(callers));
+        let callers: Vec<String> = callers.into_iter().map(Into::into).collect();
+        self.inner = self.inner.and_then(|binding| {
+            binding
+                .with_allowed_callers(callers)
+                .map_err(|error| ToolConfigFailure::invalid("invalid tool allowed callers", error))
+        });
         self
     }
 
@@ -1068,7 +1132,7 @@ mod tests {
     }
 
     #[test]
-    fn tool_binding_fingerprints_metadata_and_keeps_it_across_other_configuration() {
+    fn tool_binding_fingerprints_metadata_and_forwards_it_to_tool_spec() {
         let original = weather_factory().try_into_binding().unwrap();
         let configured = weather_factory()
             .with_strict(true)
@@ -1079,19 +1143,29 @@ mod tests {
             .no_approval()
             .try_into_binding()
             .unwrap();
-        assert_eq!(configured.spec(), original.spec());
+        assert_ne!(configured.spec(), original.spec());
         assert_ne!(configured.identity(), original.identity());
         assert!(configured.strict());
+        assert_eq!(configured.spec().strict(), Some(true));
         assert_eq!(configured.input_examples(), &[json!({"city": "Tokyo"})]);
-        assert_eq!(configured.allowed_callers(), &["host"]);
         assert_eq!(
-            configured
-                .with_strict(false)
-                .with_input_examples([])
-                .with_allowed_callers(std::iter::empty::<String>())
-                .identity(),
-            original.identity()
+            configured.spec().input_examples(),
+            &[json!({"city": "Tokyo"})]
         );
+        assert_eq!(configured.allowed_callers(), &["host"]);
+        assert_eq!(configured.spec().allowed_callers(), &["host"]);
+
+        let relaxed = configured
+            .with_strict(false)
+            .with_input_examples([])
+            .unwrap()
+            .with_allowed_callers(std::iter::empty::<String>())
+            .unwrap();
+        assert!(!relaxed.strict());
+        assert_eq!(relaxed.spec().strict(), Some(false));
+        assert!(relaxed.spec().input_examples().is_empty());
+        assert!(relaxed.spec().allowed_callers().is_empty());
+        assert_ne!(relaxed.identity(), original.identity());
     }
 
     #[cfg(feature = "json-schema")]

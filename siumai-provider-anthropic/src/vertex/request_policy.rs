@@ -9,7 +9,8 @@ use siumai_protocol_anthropic::messages::{InferenceSpeed, OutputEffort, Thinking
 use super::annotations::{GoogleVertexAnthropicTool, GoogleVertexAnthropicToolOptions};
 use super::models::*;
 use crate::request_policy::{
-    COMPUTER_USE_20250124_BETA, COMPUTER_USE_BETA, context_requirements, prepare_claude_reasoning,
+    ADVANCED_TOOL_USE_BETA, COMPUTER_USE_20250124_BETA, COMPUTER_USE_BETA, context_requirements,
+    prepare_claude_reasoning,
 };
 
 const MAX_OUTPUT_TOKENS_128K: u64 = 128_000;
@@ -48,6 +49,17 @@ impl MessagesRequestPolicy for GoogleVertexAnthropicRequestPolicy {
         }
         let mut requirements = context_requirements(request, options)?;
         for tool in &request.tools {
+            for caller in tool.allowed_callers() {
+                if siumai_protocol_anthropic::messages::ToolCaller::from_wire_str(caller).is_none()
+                {
+                    return Err(invalid(
+                        "tool allowed_callers contains an unsupported Anthropic caller",
+                    ));
+                }
+            }
+            if !tool.input_examples().is_empty() || !tool.allowed_callers().is_empty() {
+                requirements = requirements.with_beta_feature(ADVANCED_TOOL_USE_BETA)?;
+            }
             let annotation = tool
                 .annotations()
                 .decode::<GoogleVertexAnthropicToolOptions>()
@@ -74,7 +86,7 @@ fn validate_model_request(
     options: &MessagesCallOptions,
 ) -> Result<(), Error> {
     if uses_strict_sampling(model.as_str()) {
-        if options.top_k().is_some() {
+        if options.top_k().is_some() || request.generation.top_k.is_some() {
             return Err(invalid("Claude 4.7 and later do not accept top_k sampling"));
         }
         if request
@@ -152,10 +164,11 @@ pub(super) fn validate_model_options(
 
 fn validate_output_limit(model: &str, requested: Option<u64>) -> Result<(), Error> {
     let maximum = match model {
-        CLAUDE_FABLE_5_2 | CLAUDE_FABLE_5_1 | CLAUDE_FABLE_5 | CLAUDE_MYTHOS_5_2
-        | CLAUDE_MYTHOS_5_1 | CLAUDE_MYTHOS_5 | CLAUDE_OPUS_5_5 | CLAUDE_OPUS_5
-        | CLAUDE_SONNET_5_5 | CLAUDE_SONNET_5 | CLAUDE_HAIKU_5_5 | CLAUDE_OPUS_4_8
-        | CLAUDE_OPUS_4_7 | CLAUDE_OPUS_4_6 | CLAUDE_SONNET_4_6 => Some(MAX_OUTPUT_TOKENS_128K),
+        CLAUDE_OPUS_5_6 | CLAUDE_SONNET_5_6 | CLAUDE_FABLE_5_2 | CLAUDE_FABLE_5_1
+        | CLAUDE_FABLE_5 | CLAUDE_MYTHOS_5_2 | CLAUDE_MYTHOS_5_1 | CLAUDE_MYTHOS_5
+        | CLAUDE_OPUS_5_5 | CLAUDE_OPUS_5 | CLAUDE_SONNET_5_5 | CLAUDE_SONNET_5
+        | CLAUDE_HAIKU_5_5 | CLAUDE_OPUS_4_8 | CLAUDE_OPUS_4_7 | CLAUDE_OPUS_4_6
+        | CLAUDE_SONNET_4_6 => Some(MAX_OUTPUT_TOKENS_128K),
         CLAUDE_HAIKU_4_5_20251001 => Some(MAX_OUTPUT_TOKENS_64K),
         _ => None,
     };
@@ -191,11 +204,19 @@ fn reject_mid_conversation_system_messages(request: &LanguageRequest) -> Result<
 
 fn reject_url_media(request: &LanguageRequest) -> Result<(), Error> {
     if request.messages.iter().any(|message| {
-        message.content().iter().any(|part| {
-            matches!(
-                part.content(),
-                ContentPart::Media(media) if matches!(&media.data, MediaData::Url(_))
-            )
+        message.content().iter().any(|part| match part.content() {
+            ContentPart::Media(media) => matches!(&media.data, MediaData::Url(_)),
+            ContentPart::ToolResult(result) => match &result.outcome {
+                siumai_core::ToolOutcome::Parts { parts } => parts.iter().any(|item| {
+                    matches!(
+                        item,
+                        siumai_core::ToolResultPart::Media(media)
+                            if matches!(&media.data, MediaData::Url(_))
+                    )
+                }),
+                _ => false,
+            },
+            _ => false,
         })
     }) {
         return Err(Error::new(

@@ -3,8 +3,8 @@ use std::fmt;
 use serde::{Deserialize, Deserializer, Serialize, Serializer};
 use serde_json::{Value, json};
 use siumai_core::{
-    ApiModeId, ContentAnnotations, Error, PlatformId, ProtocolId, ProviderId, ProviderScope,
-    ReplayDomain, ReplayDomainId,
+    ApiModeId, ContentAnnotations, Error, MessageAnnotationTarget, PlatformId, ProtocolId,
+    ProviderId, ProviderScope, ReplayDomain, ReplayDomainId, TypedProviderAnnotation,
 };
 
 use super::video::ResponsesVideoId;
@@ -329,4 +329,65 @@ pub trait ResponsesContentAnnotationResolver: Send + Sync {
         &self,
         annotations: &ContentAnnotations,
     ) -> Result<ResponsesContentNodeOptions, Error>;
+}
+
+const MAX_MESSAGE_PHASE_BYTES: usize = 128;
+
+/// Explicit OpenAI Responses `phase` annotation attached to an assistant [`siumai_core::Message`].
+///
+/// Common Responses phase labels include `"commentary"` and `"final_answer"`.
+#[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(deny_unknown_fields)]
+pub struct ResponsesMessagePhase {
+    phase: String,
+}
+
+impl ResponsesMessagePhase {
+    /// Construct a validated message phase annotation.
+    pub fn new(phase: impl Into<String>) -> Result<Self, Error> {
+        let phase = phase.into();
+        validate_message_phase(&phase)?;
+        Ok(Self { phase })
+    }
+
+    /// Construct the standard `"commentary"` assistant message phase.
+    pub fn commentary() -> Self {
+        Self {
+            phase: "commentary".to_string(),
+        }
+    }
+
+    /// Construct the standard `"final_answer"` assistant message phase.
+    pub fn final_answer() -> Self {
+        Self {
+            phase: "final_answer".to_string(),
+        }
+    }
+
+    /// Return the wire phase string.
+    pub fn as_str(&self) -> &str {
+        &self.phase
+    }
+
+    pub(crate) fn validate(&self) -> Result<(), Error> {
+        validate_message_phase(&self.phase)
+    }
+}
+
+impl TypedProviderAnnotation for ResponsesMessagePhase {
+    type Target = MessageAnnotationTarget;
+
+    const NAMESPACE: &'static str = "openai.responses.message_phase";
+}
+
+pub(crate) fn validate_message_phase(phase: &str) -> Result<(), Error> {
+    if phase.trim().is_empty()
+        || phase.len() > MAX_MESSAGE_PHASE_BYTES
+        || phase.chars().any(char::is_control)
+    {
+        return Err(Error::invalid_input(
+            "OpenAI Responses message phase must be 1..=128 non-control characters",
+        ));
+    }
+    Ok(())
 }

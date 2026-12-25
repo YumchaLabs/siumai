@@ -4,15 +4,41 @@ use base64::Engine as _;
 use serde_json::{Map, Value};
 use siumai_core::{
     Citation, ContentPart, LanguageCompletionReason, LanguageIncompleteReason, LanguageResponse,
-    LanguageTermination, MediaData, MediaPart, ModelId, OpaqueProviderItem, ProviderItemRelation,
-    ProviderProvenance, ProviderScope, ToolCall, Usage, UsageValue,
+    LanguageTermination, MediaData, MediaPart, ModelId, OpaqueProviderItem,
+    PartialLanguageOutputPart, ProviderItemRelation, ProviderProvenance, ProviderScope, ToolCall,
+    Usage, UsageValue, Warning,
 };
 
 use super::native_content::{caller_is_replayable, inspect_hosted_tool_value, validate_caller};
 use super::wire::{
     MessageResponseWire, MessagesUsageIteration, MessagesUsageIterationKind, UsageWire,
 };
-use super::{MessagesCodecError, OPAQUE_CONTENT_BLOCK_KIND, PROTOCOL_ID};
+use super::{
+    MessagesCodecError, OPAQUE_CONTENT_BLOCK_KIND, OPAQUE_TRUNCATED_TOOL_CALL_KIND, PROTOCOL_ID,
+};
+
+/// Strictness policy for decoding Anthropic Messages responses and SSE streams.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum MessagesDecodeMode {
+    /// Official Anthropic Messages strict validation (default).
+    /// Requires non-empty signatures on thinking blocks and rejects unknown SSE events.
+    #[default]
+    Strict,
+    /// Lenient compatibility mode for Anthropic-compatible gateways and proxies.
+    /// Tolerates unsigned thinking blocks and ignores unknown SSE event types.
+    Lenient,
+}
+
+/// Decode a bounded truncated tool call retained after `max_tokens` exhaustion.
+pub fn decode_truncated_tool_call(item: &OpaqueProviderItem) -> Option<PartialLanguageOutputPart> {
+    if item.kind() != OPAQUE_TRUNCATED_TOOL_CALL_KIND
+        || item.provenance().protocol().as_str() != PROTOCOL_ID
+    {
+        return None;
+    }
+    serde_json::from_value(item.data().clone()).ok()
+}
 
 /// Decode one terminal Anthropic Messages response into the canonical response.
 ///
@@ -23,15 +49,26 @@ pub fn decode_response(
     scope: &ProviderScope,
     requested_model: &ModelId,
 ) -> Result<LanguageResponse, MessagesCodecError> {
+    decode_response_with_mode(body, scope, requested_model, MessagesDecodeMode::Strict)
+}
+
+/// Decode one terminal Anthropic Messages response using an explicit decode strictness mode.
+pub fn decode_response_with_mode(
+    body: &[u8],
+    scope: &ProviderScope,
+    requested_model: &ModelId,
+    mode: MessagesDecodeMode,
+) -> Result<LanguageResponse, MessagesCodecError> {
     let wire = serde_json::from_slice::<MessageResponseWire>(body)
         .map_err(MessagesCodecError::json_decode)?;
-    decode_response_wire(wire, scope, requested_model)
+    decode_response_wire(wire, scope, requested_model, mode)
 }
 
 pub(crate) fn decode_response_wire(
     wire: MessageResponseWire,
     scope: &ProviderScope,
     requested_model: &ModelId,
+    mode: MessagesDecodeMode,
 ) -> Result<LanguageResponse, MessagesCodecError> {
     if wire.kind != "message" || wire.role != "assistant" {
         return Err(MessagesCodecError::ProtocolViolation {
@@ -66,7 +103,7 @@ pub(crate) fn decode_response_wire(
             {
                 continue;
             }
-            content.extend(decode_content_block(block, scope, &model)?);
+            content.extend(decode_content_block_with_mode(block, scope, &model, mode)?);
         }
         content
     };
@@ -92,6 +129,7 @@ pub(crate) struct StreamResponseParts<'a> {
     pub(crate) stop_sequence: Option<String>,
     pub(crate) stop_details: Option<Value>,
     pub(crate) content: Vec<ContentPart>,
+    pub(crate) warnings: Vec<Warning>,
     pub(crate) usage_wire: &'a UsageWire,
     pub(crate) provider: BTreeMap<String, Value>,
 }
@@ -124,6 +162,7 @@ pub(crate) fn build_stream_response(
             response
                 .with_id(parts.id)
                 .with_model(parts.model)
+                .with_warnings(parts.warnings)
                 .with_provider_metadata(single_namespace_metadata(provider))
         })
 }
@@ -135,10 +174,11 @@ pub(super) fn is_thinking_block(block: &Value) -> bool {
     )
 }
 
-pub(crate) fn decode_content_block(
+pub(crate) fn decode_content_block_with_mode(
     block: &Value,
     scope: &ProviderScope,
     model: &ModelId,
+    mode: MessagesDecodeMode,
 ) -> Result<Vec<ContentPart>, MessagesCodecError> {
     let object = block
         .as_object()
@@ -154,13 +194,30 @@ pub(crate) fn decode_content_block(
         "text" => decode_text_block(object),
         "thinking" => {
             let thinking = required_string(object, "thinking")?;
-            required_non_empty_string(object, "signature")?;
-            Ok(vec![
-                ContentPart::Reasoning {
+            let signature = match object.get("signature") {
+                None | Some(Value::Null) => None,
+                Some(Value::String(signature)) if signature.is_empty() => None,
+                Some(Value::String(signature)) => Some(signature.as_str()),
+                Some(_) => {
+                    return Err(MessagesCodecError::ProtocolViolation {
+                        reason: "response content block signature was not a string",
+                    });
+                }
+            };
+            match (signature, mode) {
+                (Some(_), _) => Ok(vec![
+                    ContentPart::Reasoning {
+                        text: thinking.to_string(),
+                    },
+                    ContentPart::ProviderOpaque(retain_native_block(block, scope, model)?),
+                ]),
+                (None, MessagesDecodeMode::Lenient) => Ok(vec![ContentPart::Reasoning {
                     text: thinking.to_string(),
-                },
-                ContentPart::ProviderOpaque(retain_native_block(block, scope, model)?),
-            ])
+                }]),
+                (None, MessagesDecodeMode::Strict) => Err(MessagesCodecError::ProtocolViolation {
+                    reason: "response content block omitted a required field",
+                }),
+            }
         }
         "redacted_thinking" => {
             required_non_empty_string(object, "data")?;

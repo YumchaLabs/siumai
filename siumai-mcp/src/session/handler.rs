@@ -5,7 +5,7 @@ use rmcp::ClientHandler;
 use rmcp::model::{
     ClientCapabilities, ClientConfig, ElicitRequestParams, ElicitResult, ElicitationAction,
     ElicitationCapability, ErrorData, FormElicitationCapability, Implementation, JsonRpcMessage,
-    RequestId, ServerNotification, UrlElicitationCapability,
+    ProtocolVersion, RequestId, ServerNotification, UrlElicitationCapability,
 };
 #[allow(deprecated)]
 use rmcp::model::{ListRootsResult, Root};
@@ -157,6 +157,7 @@ impl ClientHandler for SessionHandler {
             capabilities,
             Implementation::new("siumai-mcp", env!("CARGO_PKG_VERSION")),
         )
+        .with_protocol_version(ProtocolVersion::LATEST_WITH_INITIALIZE)
     }
 
     #[allow(deprecated)]

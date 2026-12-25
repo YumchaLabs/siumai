@@ -17,6 +17,7 @@ pub struct LanguageRequestBudget {
 }
 
 impl LanguageRequestBudget {
+    /// Create a request validation budget with explicit opaque-item and annotation caps.
     pub const fn new(
         opaque_provider_items: OpaqueProviderBudget,
         provider_annotations: ProviderAnnotationBudget,
@@ -27,10 +28,12 @@ impl LanguageRequestBudget {
         }
     }
 
+    /// Return the budget governing retained opaque provider items.
     pub const fn opaque_provider_items(self) -> OpaqueProviderBudget {
         self.opaque_provider_items
     }
 
+    /// Return the budget governing durable provider annotations.
     pub const fn provider_annotations(self) -> ProviderAnnotationBudget {
         self.provider_annotations
     }
@@ -45,20 +48,27 @@ impl Default for LanguageRequestBudget {
     }
 }
 
+/// Canonical provider-neutral request for a language model generation or stream.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct LanguageRequest {
+    /// Ordered conversation messages sent to the model.
     pub messages: Vec<Message>,
+    /// Portable sampling, output-length, and reasoning controls.
     #[serde(default)]
     pub generation: GenerationConfig,
+    /// Executable function tool specifications offered to the model.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub tools: Vec<ToolSpec>,
+    /// Portable directive controlling whether and which tool the model should invoke.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub tool_choice: Option<ToolChoice>,
+    /// Optional JSON Schema specification constraining structured response output.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub structured_output: Option<StructuredOutputSpec>,
 }
 
 impl LanguageRequest {
+    /// Construct a language request from an ordered list of messages with default settings.
     pub fn new(messages: Vec<Message>) -> Self {
         Self {
             messages,
@@ -75,31 +85,55 @@ impl LanguageRequest {
         self
     }
 
+    /// Replace the portable [`GenerationConfig`] on this request.
     pub fn with_generation(mut self, generation: GenerationConfig) -> Self {
         self.generation = generation;
         self
     }
 
+    /// Cap the maximum number of output tokens the model may generate.
     pub fn with_max_output_tokens(mut self, max_output_tokens: u64) -> Self {
         self.generation.max_output_tokens = Some(max_output_tokens);
         self
     }
 
+    /// Set sampling temperature (must be finite and non-negative).
     pub fn with_temperature(mut self, temperature: f64) -> Self {
         self.generation.temperature = Some(temperature);
         self
     }
 
+    /// Set nucleus sampling probability mass `top_p` in `[0.0, 1.0]`.
     pub fn with_top_p(mut self, top_p: f64) -> Self {
         self.generation.top_p = Some(top_p);
         self
     }
 
+    /// Set top-k sampling candidate cap (must be greater than zero).
+    pub fn with_top_k(mut self, top_k: u32) -> Self {
+        self.generation.top_k = Some(top_k);
+        self
+    }
+
+    /// Set presence penalty in `[-2.0, 2.0]`.
+    pub fn with_presence_penalty(mut self, presence_penalty: f64) -> Self {
+        self.generation.presence_penalty = Some(presence_penalty);
+        self
+    }
+
+    /// Set frequency penalty in `[-2.0, 2.0]`.
+    pub fn with_frequency_penalty(mut self, frequency_penalty: f64) -> Self {
+        self.generation.frequency_penalty = Some(frequency_penalty);
+        self
+    }
+
+    /// Set a best-effort deterministic sampling seed when supported by the provider.
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.generation.seed = Some(seed);
         self
     }
 
+    /// Set stop sequences that terminate generation when encountered.
     pub fn with_stop_sequences<I, S>(mut self, sequences: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -109,11 +143,13 @@ impl LanguageRequest {
         self
     }
 
+    /// Request a portable [`ReasoningEffort`] level on reasoning-capable models.
     pub fn with_reasoning(mut self, reasoning: ReasoningEffort) -> Self {
         self.generation.reasoning = Some(reasoning);
         self
     }
 
+    /// Set the executable [`ToolSpec`] definitions exposed to the model.
     pub fn with_tools<I>(mut self, tools: I) -> Self
     where
         I: IntoIterator<Item = ToolSpec>,
@@ -122,11 +158,13 @@ impl LanguageRequest {
         self
     }
 
+    /// Set the portable [`ToolChoice`] directive for this request.
     pub fn with_tool_choice(mut self, tool_choice: ToolChoice) -> Self {
         self.tool_choice = Some(tool_choice);
         self
     }
 
+    /// Request structured output conforming to `structured_output`.
     pub fn with_structured_output(mut self, structured_output: StructuredOutputSpec) -> Self {
         self.structured_output = Some(structured_output);
         self
@@ -249,26 +287,43 @@ impl From<&str> for LanguageInput {
     }
 }
 
+/// Validation failure for a canonical [`LanguageRequest`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum LanguageRequestError {
+    /// Generation parameters violated portable numeric or sequence bounds.
     #[error(transparent)]
     Generation(#[from] GenerationConfigError),
+    /// A message violated the canonical role/content contract.
     #[error("message {message_index} violates the canonical role/content contract: {source}")]
     InvalidMessage {
+        /// Zero-based index of the offending message.
         message_index: usize,
+        /// Underlying role/content validation failure.
         source: MessageValidationError,
     },
+    /// Two tool specifications declared the same name.
     #[error("tool `{name}` is defined more than once")]
-    DuplicateTool { name: String },
+    DuplicateTool {
+        /// Duplicate tool name.
+        name: String,
+    },
+    /// [`ToolChoice::Named`] referenced a tool absent from [`LanguageRequest::tools`].
     #[error("tool choice names undefined tool `{name}`")]
-    UnknownToolChoice { name: String },
+    UnknownToolChoice {
+        /// Undefined tool name.
+        name: String,
+    },
+    /// [`StructuredOutputSpec::name`] was empty or whitespace-only.
     #[error("structured output name must not be empty")]
     EmptyStructuredOutputName,
+    /// [`StructuredOutputSpec::schema`] was neither a JSON Schema object nor boolean.
     #[error("structured output schema must be a JSON Schema object or boolean")]
     InvalidStructuredOutputSchema,
+    /// Retained opaque provider items exceeded validation bounds.
     #[error(transparent)]
     OpaqueProviderItems(#[from] OpaqueProviderItemError),
+    /// Attached provider annotations exceeded validation bounds.
     #[error(transparent)]
     ProviderAnnotations(#[from] ProviderAnnotationError),
 }
@@ -281,12 +336,19 @@ pub enum LanguageRequestError {
 #[serde(rename_all = "lowercase")]
 #[non_exhaustive]
 pub enum ReasoningEffort {
+    /// Disable explicit reasoning where supported.
     None,
+    /// Minimal reasoning effort for low-latency turns.
     Minimal,
+    /// Light reasoning effort.
     Low,
+    /// Balanced default reasoning effort.
     Medium,
+    /// Deep reasoning effort for harder problems.
     High,
+    /// Extra-high reasoning effort on models that distinguish it from `High`.
     XHigh,
+    /// Maximum supported reasoning effort.
     Max,
 }
 
@@ -310,44 +372,98 @@ impl ReasoningEffort {
 /// Providers reject controls they cannot encode without loss. Model-specific
 /// controls remain in typed provider options.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct GenerationConfig {
+    /// Maximum number of tokens the model may emit.
     pub max_output_tokens: Option<u64>,
+    /// Sampling temperature (finite, non-negative).
     pub temperature: Option<f64>,
+    /// Nucleus sampling cumulative probability threshold in `[0.0, 1.0]`.
     pub top_p: Option<f64>,
+    /// Top-k sampling candidate cap (`>= 1`).
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    /// Presence penalty in `[-2.0, 2.0]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f64>,
+    /// Frequency penalty in `[-2.0, 2.0]`.
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f64>,
+    /// Stop sequences that halt generation when matched.
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stop_sequences: Vec<String>,
+    /// Best-effort deterministic sampling seed.
     pub seed: Option<u64>,
+    /// Portable reasoning effort directive.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub reasoning: Option<ReasoningEffort>,
 }
 
+/// Validation failure for [`GenerationConfig`].
 #[derive(Debug, Clone, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum GenerationConfigError {
+    /// `temperature` was NaN, infinite, or negative.
     #[error("temperature must be finite and non-negative")]
     InvalidTemperature,
+    /// `top_p` was NaN, infinite, or outside `[0.0, 1.0]`.
     #[error("top_p must be finite and between 0 and 1 inclusive")]
     InvalidTopP,
+    /// `top_k` was set to `0`.
+    #[error("top_k must be greater than zero")]
+    InvalidTopK,
+    /// `presence_penalty` was NaN, infinite, or outside `[-2.0, 2.0]`.
+    #[error("presence_penalty must be finite and between -2 and 2 inclusive")]
+    InvalidPresencePenalty,
+    /// `frequency_penalty` was NaN, infinite, or outside `[-2.0, 2.0]`.
+    #[error("frequency_penalty must be finite and between -2 and 2 inclusive")]
+    InvalidFrequencyPenalty,
+    /// An entry in `stop_sequences` was empty.
     #[error("stop sequence {index} must not be empty")]
-    EmptyStopSequence { index: usize },
+    EmptyStopSequence {
+        /// Zero-based index of the empty stop sequence.
+        index: usize,
+    },
 }
 
 impl GenerationConfig {
+    /// Set the maximum number of output tokens.
     pub fn with_max_output_tokens(mut self, max_output_tokens: u64) -> Self {
         self.max_output_tokens = Some(max_output_tokens);
         self
     }
 
+    /// Set the sampling temperature.
     pub fn with_temperature(mut self, temperature: f64) -> Self {
         self.temperature = Some(temperature);
         self
     }
 
+    /// Set the nucleus sampling `top_p` probability mass.
     pub fn with_top_p(mut self, top_p: f64) -> Self {
         self.top_p = Some(top_p);
         self
     }
 
+    /// Set the top-k candidate cap.
+    pub fn with_top_k(mut self, top_k: u32) -> Self {
+        self.top_k = Some(top_k);
+        self
+    }
+
+    /// Set the presence penalty.
+    pub fn with_presence_penalty(mut self, presence_penalty: f64) -> Self {
+        self.presence_penalty = Some(presence_penalty);
+        self
+    }
+
+    /// Set the frequency penalty.
+    pub fn with_frequency_penalty(mut self, frequency_penalty: f64) -> Self {
+        self.frequency_penalty = Some(frequency_penalty);
+        self
+    }
+
+    /// Set the stop sequences that halt generation.
     pub fn with_stop_sequences<I, S>(mut self, sequences: I) -> Self
     where
         I: IntoIterator<Item = S>,
@@ -357,16 +473,19 @@ impl GenerationConfig {
         self
     }
 
+    /// Set the best-effort deterministic sampling seed.
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.seed = Some(seed);
         self
     }
 
+    /// Set the portable reasoning effort level.
     pub fn with_reasoning(mut self, reasoning: ReasoningEffort) -> Self {
         self.reasoning = Some(reasoning);
         self
     }
 
+    /// Validate all configured generation bounds.
     pub fn validate(&self) -> Result<(), GenerationConfigError> {
         if self
             .temperature
@@ -379,6 +498,21 @@ impl GenerationConfig {
             .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
         {
             return Err(GenerationConfigError::InvalidTopP);
+        }
+        if self.top_k == Some(0) {
+            return Err(GenerationConfigError::InvalidTopK);
+        }
+        if self
+            .presence_penalty
+            .is_some_and(|value| !value.is_finite() || !(-2.0..=2.0).contains(&value))
+        {
+            return Err(GenerationConfigError::InvalidPresencePenalty);
+        }
+        if self
+            .frequency_penalty
+            .is_some_and(|value| !value.is_finite() || !(-2.0..=2.0).contains(&value))
+        {
+            return Err(GenerationConfigError::InvalidFrequencyPenalty);
         }
         if let Some(index) = self
             .stop_sequences
@@ -395,17 +529,28 @@ impl GenerationConfig {
 #[derive(Debug, Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ToolChoice {
+    /// Let the model decide whether to call tools or respond directly.
     Auto,
+    /// Prevent the model from calling any declared tools.
     None,
+    /// Require the model to invoke at least one declared tool.
     Required,
-    Named { name: String },
+    /// Require the model to invoke the specifically named declared tool.
+    Named {
+        /// Exact name of a tool declared in [`LanguageRequest::tools`].
+        name: String,
+    },
 }
 
 /// Provider-neutral JSON Schema request shaping.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 pub struct StructuredOutputSpec {
+    /// Identifier for the structured output schema.
     pub name: String,
+    /// Optional human-readable description forwarded to supporting providers.
     pub description: Option<String>,
+    /// JSON Schema object or boolean constraining the output payload.
     pub schema: Value,
+    /// Request strict provider-side schema enforcement where supported.
     pub strict: bool,
 }

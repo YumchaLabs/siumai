@@ -12,7 +12,8 @@ use siumai_core::{
     CallOptions, EmbeddingModelProvider, Error, ImageEditModelProvider, ImageModelProvider,
     LanguageModelProvider, ModelId, ModelListPage, ModelListRequest, ModelLookupError, Provider,
     ProviderId, RemoteModelCatalog, RerankModelProvider, SpeechModelProvider,
-    TranscriptionModelProvider, VideoModelProvider,
+    StreamingSpeechModelProvider, StreamingTranscriptionModelProvider, TranscriptionModelProvider,
+    VideoModelProvider,
 };
 
 /// A typed hub around one concrete configured provider.
@@ -140,11 +141,35 @@ where
 
 impl<P> Siumai<P>
 where
+    P: StreamingSpeechModelProvider,
+{
+    /// Bind a streaming speech model produced by this configured provider.
+    pub fn streaming_speech(&self, model: impl Into<String>) -> Result<P::Model, ModelLookupError> {
+        self.provider.streaming_speech_model(ModelId::new(model)?)
+    }
+}
+
+impl<P> Siumai<P>
+where
     P: TranscriptionModelProvider,
 {
     /// Bind a transcription model produced by this configured provider.
     pub fn transcription(&self, model: impl Into<String>) -> Result<P::Model, ModelLookupError> {
         self.provider.transcription_model(ModelId::new(model)?)
+    }
+}
+
+impl<P> Siumai<P>
+where
+    P: StreamingTranscriptionModelProvider,
+{
+    /// Bind a streaming transcription model produced by this configured provider.
+    pub fn streaming_transcription(
+        &self,
+        model: impl Into<String>,
+    ) -> Result<P::Model, ModelLookupError> {
+        self.provider
+            .streaming_transcription_model(ModelId::new(model)?)
     }
 }
 
@@ -215,6 +240,7 @@ impl<B, P, E> SiumaiProviderBuilder<B, P, E>
 where
     P: Provider,
 {
+    /// Wrap a native provider builder together with its terminal build function.
     pub fn new(inner: B, build_fn: fn(B) -> Result<P, E>) -> Self {
         Self { inner, build_fn }
     }
@@ -247,6 +273,7 @@ where
 pub struct SiumaiBuilder;
 
 impl SiumaiBuilder {
+    /// Create a zero-state [`SiumaiBuilder`] entry point.
     pub const fn new() -> Self {
         Self
     }
@@ -506,6 +533,27 @@ impl SiumaiBuilder {
     > {
         Ok(SiumaiProviderBuilder::new(
             siumai_providers_compat::OpenAiCompatibleProvider::custom(name, base_url)?,
+            siumai_providers_compat::OpenAiCompatibleProviderBuilder::build,
+        ))
+    }
+
+    /// Start configuring a custom OpenAI-compatible hub with an explicit
+    /// [`siumai_transport::EndpointConfig`] (supporting LAN, Docker, Tailscale, or internal HTTPS
+    /// gateways).
+    pub fn openai_compatible_endpoint(
+        self,
+        name: impl Into<String>,
+        endpoint: siumai_transport::EndpointConfig,
+    ) -> Result<
+        SiumaiProviderBuilder<
+            siumai_providers_compat::OpenAiCompatibleProviderBuilder,
+            siumai_providers_compat::OpenAiCompatibleProvider,
+            siumai_providers_compat::OpenAiCompatibleConfigError,
+        >,
+        siumai_providers_compat::OpenAiCompatibleConfigError,
+    > {
+        Ok(SiumaiProviderBuilder::new(
+            siumai_providers_compat::OpenAiCompatibleProvider::custom_endpoint(name, endpoint)?,
             siumai_providers_compat::OpenAiCompatibleProviderBuilder::build,
         ))
     }

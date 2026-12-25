@@ -13,7 +13,12 @@ pub use siumai_provider_audio::deepgram::{
     DeepgramProfileError, DeepgramProvider, DeepgramProviderBuilder, DeepgramSpeechModel,
     DeepgramTranscriptionModel,
 };
+#[cfg(feature = "deepgram-streaming")]
+pub use siumai_provider_audio::deepgram::{
+    DeepgramStreamingSpeechModel, DeepgramStreamingTranscriptionModel,
+};
 
+/// Known Deepgram transcription and Aura speech model constants.
 pub mod models {
     pub use siumai_provider_audio::deepgram::models::{
         AURA_2_THALIA_EN, CURRENT_SPEECH_MODELS, CURRENT_TRANSCRIPTION_MODELS, DEFAULT_SPEECH,
@@ -21,6 +26,7 @@ pub mod models {
     };
 }
 
+/// Typed Deepgram options for transcription and speech synthesis.
 pub mod options {
     pub use siumai_provider_audio::deepgram::{
         DeepgramDiarizeModel, DeepgramRedaction, DeepgramSpeechOptions, DeepgramSummarizeOption,

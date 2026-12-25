@@ -2235,3 +2235,232 @@ async fn vertex_generate_content_sends_cache_control_and_media_processing() {
     assert_eq!(response.output_text().as_deref(), Some("ok"));
     server.verify().await;
 }
+
+#[tokio::test]
+async fn vertex_dynamic_token_source_supports_refresh_and_retries_on_401() {
+    struct RotatingSource {
+        calls: AtomicUsize,
+    }
+
+    #[async_trait]
+    impl VertexGeminiTokenSource for RotatingSource {
+        async fn token(&self) -> Result<VertexGeminiAccessToken, Error> {
+            let n = self.calls.fetch_add(1, Ordering::SeqCst);
+            let value = if n == 0 {
+                "expired-vertex-token"
+            } else {
+                "refreshed-vertex-token"
+            };
+            VertexGeminiAccessToken::new(value).map_err(|source| {
+                Error::new(ErrorKind::Authentication, "bad token").with_source(source)
+            })
+        }
+    }
+
+    let source = Arc::new(RotatingSource {
+        calls: AtomicUsize::new(0),
+    });
+    let auth = VertexGeminiCredential::dynamic(source.clone())
+        .into_auth()
+        .unwrap();
+    assert!(auth.supports_refresh());
+
+    let server = MockServer::start().await;
+    Mock::given(method("POST"))
+        .and(request_target(format!(
+            "{PUBLISHER}/models/{FUTURE_MODEL}:generateContent"
+        )))
+        .and(header("authorization", "Bearer expired-vertex-token"))
+        .respond_with(ResponseTemplate::new(401).set_body_json(json!({
+            "error": {"code": 401, "status": "UNAUTHENTICATED", "message": "expired"}
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+    Mock::given(method("POST"))
+        .and(request_target(format!(
+            "{PUBLISHER}/models/{FUTURE_MODEL}:generateContent"
+        )))
+        .and(header("authorization", "Bearer refreshed-vertex-token"))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_bytes(generated_response(json!([{"text": "refreshed ok"}])).to_string()),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = local_provider_builder(
+        format!("{}{PUBLISHER}", server.uri()),
+        VertexGeminiCredential::dynamic(source.clone()),
+    )
+    .with_http_transport_settings(
+        ProviderHttpTransportSettings::default().with_retry_policy(
+            RetryPolicy::new(2)
+                .unwrap()
+                .with_backoff(Duration::ZERO, Duration::ZERO),
+        ),
+    )
+    .build()
+    .unwrap();
+    let model = provider.language(FUTURE_MODEL).unwrap();
+    let response = model
+        .generate(
+            LanguageRequest::new(vec![Message::user("hello")]),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.output_text().as_deref(), Some("refreshed ok"));
+    assert_eq!(source.calls.load(Ordering::SeqCst), 2);
+    server.verify().await;
+}
+
+#[tokio::test]
+async fn vertex_gemini_image_routes_through_generate_content_with_usage_and_keeps_imagen_predict() {
+    let server = MockServer::start().await;
+    let gemini_model = crate::GEMINI_3_1_FLASH_IMAGE;
+    Mock::given(method("POST"))
+        .and(request_target(format!(
+            "{PUBLISHER}/models/{gemini_model}:generateContent"
+        )))
+        .and(body_json(json!({
+            "contents": [{"role": "user", "parts": [{"text": "A cobalt owl"}]}],
+            "generationConfig": {
+                "responseModalities": ["IMAGE"],
+                "imageConfig": {
+                    "aspectRatio": "16:9",
+                    "imageSize": "2K",
+                    "personGeneration": "allow_adult",
+                    "outputMimeType": "image/png"
+                },
+                "seed": 42
+            }
+        })))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .insert_header("x-goog-request-id", "vertex-img-req-1")
+                .set_body_bytes(
+                    json!({
+                        "responseId": "vertex-img-resp-1",
+                        "modelVersion": gemini_model,
+                        "candidates": [{
+                            "content": {
+                                "role": "model",
+                                "parts": [{
+                                    "inlineData": {
+                                        "mimeType": "image/png",
+                                        "data": "AQIDBA=="
+                                    }
+                                }]
+                            },
+                            "finishReason": "STOP"
+                        }],
+                        "usageMetadata": {
+                            "promptTokenCount": 9,
+                            "candidatesTokenCount": 1290,
+                            "candidatesTokensDetails": [{"modality": "IMAGE", "tokenCount": 1290}],
+                            "totalTokenCount": 1299
+                        }
+                    })
+                    .to_string(),
+                ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    Mock::given(method("POST"))
+        .and(request_target(format!(
+            "{PUBLISHER}/models/imagen-4.0-generate-001:predict"
+        )))
+        .respond_with(
+            ResponseTemplate::new(200)
+                .insert_header("content-type", "application/json")
+                .set_body_bytes(
+                    json!({
+                        "predictions": [{
+                            "bytesBase64Encoded": "AQID",
+                            "mimeType": "image/png"
+                        }]
+                    })
+                    .to_string(),
+                ),
+        )
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let provider = local_provider(
+        &server,
+        PUBLISHER,
+        VertexGeminiCredential::access_token(TOKEN),
+    );
+    let image_model = provider.image(gemini_model).unwrap();
+    let opts = VertexGeminiImageOptions::new()
+        .with_aspect_ratio(crate::GeminiImageAspectRatio::LandscapeSixteenNine)
+        .with_image_size(crate::GeminiImageSize::TwoK)
+        .with_person_generation(VertexGeminiPersonGeneration::AllowAdult);
+    let req = ImageRequest::new("A cobalt owl")
+        .unwrap()
+        .with_aspect_ratio("16:9")
+        .unwrap()
+        .with_seed(42)
+        .with_format("image/png")
+        .unwrap();
+    let response = image_model
+        .generate_image(
+            req,
+            CallOptions::default()
+                .with_provider_options_for(&image_model, &opts)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.images.len(), 1);
+    assert_eq!(response.images[0].media_type, "image/png");
+    assert_eq!(
+        response.images[0].data,
+        MediaData::Bytes(vec![1, 2, 3, 4].into())
+    );
+    assert_eq!(response.usage.input_tokens_opt(), Some(9));
+    assert_eq!(response.usage.output_tokens_opt(), Some(1290));
+    assert_eq!(response.usage.total_tokens_opt(), Some(1299));
+    assert_eq!(
+        response.metadata.request_id.as_deref(),
+        Some("vertex-img-req-1")
+    );
+
+    // Conflicting portable vs typed aspect ratio fails locally.
+    let conflict_req = ImageRequest::new("conflict")
+        .unwrap()
+        .with_aspect_ratio("1:1")
+        .unwrap();
+    assert_eq!(
+        image_model
+            .generate_image(
+                conflict_req,
+                CallOptions::default()
+                    .with_provider_options_for(&image_model, &opts)
+                    .unwrap(),
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+
+    // Legacy Imagen model still uses :predict.
+    let imagen = provider.image("imagen-4.0-generate-001").unwrap();
+    let imagen_resp = imagen
+        .generate_image(
+            ImageRequest::new("A red kite").unwrap(),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(imagen_resp.images.len(), 1);
+    server.verify().await;
+}

@@ -2,13 +2,14 @@
 
 use std::collections::{BTreeMap, BTreeSet};
 
+use base64::{Engine, engine::general_purpose::STANDARD};
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value, json};
 use siumai_core::{
     Citation, ContentPart, Error, ErrorKind, ExecutionOwner, LanguageCompletionReason,
     LanguageIncompleteReason, LanguageRequest, LanguageResponse, LanguageTermination, MediaData,
-    MessageRole, ModelId, PartialLanguageOutput, PartialLanguageOutputPart, ReasoningEffort,
-    ToolCall, ToolChoice, ToolOutcome, Usage, UsageValue,
+    MediaPart, MessageRole, ModelId, PartialLanguageOutput, PartialLanguageOutputPart,
+    ReasoningEffort, ToolCall, ToolChoice, ToolOutcome, ToolResultPart, Usage, UsageValue,
 };
 
 use super::chat_limits::{
@@ -142,18 +143,30 @@ pub(super) fn encode_request(
         ));
     }
     let thinking = resolve_thinking(generation.reasoning, options.thinking)?;
+    let k = resolve_k(generation.top_k, options.k)?;
+    let frequency_penalty = resolve_unit_penalty(
+        "frequency_penalty",
+        generation.frequency_penalty,
+        options.frequency_penalty,
+    )?;
+    let presence_penalty = resolve_unit_penalty(
+        "presence_penalty",
+        generation.presence_penalty,
+        options.presence_penalty,
+    )?;
     insert_optional(&mut body, "temperature", generation.temperature);
     insert_optional(&mut body, "p", generation.top_p);
-    insert_optional(&mut body, "k", options.k);
+    insert_optional(&mut body, "k", k);
     insert_optional(&mut body, "max_tokens", generation.max_output_tokens);
     insert_optional(&mut body, "seed", generation.seed);
     if !generation.stop_sequences.is_empty() {
         body["stop_sequences"] = json!(generation.stop_sequences);
     }
-    insert_optional(&mut body, "frequency_penalty", options.frequency_penalty);
-    insert_optional(&mut body, "presence_penalty", options.presence_penalty);
+    insert_optional(&mut body, "frequency_penalty", frequency_penalty);
+    insert_optional(&mut body, "presence_penalty", presence_penalty);
     insert_optional(&mut body, "thinking", thinking);
     insert_optional(&mut body, "safety_mode", options.safety_mode);
+    insert_optional(&mut body, "citation_options", options.citation_options);
     if let Some(format) = options.response_format {
         body["response_format"] = match format {
             CohereResponseFormat::Text => json!({"type": "text"}),
@@ -173,6 +186,7 @@ pub(super) fn encode_request(
         insert_optional(&mut body, "strict_tools", options.strict_tools);
     }
     insert_optional(&mut body, "logprobs", options.logprobs);
+    insert_optional(&mut body, "priority", options.priority);
     Ok(body)
 }
 
@@ -252,6 +266,42 @@ fn insert_optional<T: serde::Serialize>(body: &mut Value, field: &str, value: Op
     }
 }
 
+fn resolve_k(portable: Option<u32>, typed: Option<u32>) -> Result<Option<u32>, Error> {
+    if portable.is_some_and(|value| value > 500) {
+        return Err(invalid("Cohere Chat k must be between 0 and 500"));
+    }
+    if let (Some(portable), Some(typed)) = (portable, typed)
+        && portable != typed
+    {
+        return Err(invalid("Cohere Chat k conflicts with portable top_k"));
+    }
+    Ok(typed.or(portable))
+}
+
+fn resolve_unit_penalty(
+    name: &'static str,
+    portable: Option<f64>,
+    typed: Option<f64>,
+) -> Result<Option<f64>, Error> {
+    if portable.is_some_and(|value| !(0.0..=1.0).contains(&value)) {
+        return Err(invalid(if name == "frequency_penalty" {
+            "Cohere Chat frequency_penalty must be between 0 and 1"
+        } else {
+            "Cohere Chat presence_penalty must be between 0 and 1"
+        }));
+    }
+    if let (Some(portable), Some(typed)) = (portable, typed)
+        && portable != typed
+    {
+        return Err(invalid(if name == "frequency_penalty" {
+            "Cohere Chat frequency_penalty conflicts with portable frequency_penalty"
+        } else {
+            "Cohere Chat presence_penalty conflicts with portable presence_penalty"
+        }));
+    }
+    Ok(typed.or(portable))
+}
+
 fn resolve_thinking(
     reasoning: Option<ReasoningEffort>,
     typed: Option<CohereThinking>,
@@ -308,12 +358,7 @@ fn encode_messages(request: &LanguageRequest) -> Result<Vec<Value>, Error> {
                     if message.role() == MessageRole::User
                         && media.media_type.starts_with("image/") =>
                 {
-                    let MediaData::Url(url) = &media.data else {
-                        return Err(unsupported("Cohere Chat images require a URL or data URI"));
-                    };
-                    if url.trim().is_empty() {
-                        return Err(invalid("Cohere Chat image URL must not be empty"));
-                    }
+                    let url = encode_image_url(media)?;
                     content.push(json!({"type": "image_url", "image_url": {"url": url}}));
                 }
                 ContentPart::ToolCall(call) => {
@@ -329,18 +374,7 @@ fn encode_messages(request: &LanguageRequest) -> Result<Vec<Value>, Error> {
                     {
                         return Err(invalid("Cohere tool message requires a valid tool_call_id"));
                     }
-                    let (text, object) = match &result.outcome {
-                        ToolOutcome::Success { value } => {
-                            (serde_json::to_string(value), value.is_object())
-                        }
-                        outcome => (serde_json::to_string(outcome), true),
-                    };
-                    let text = text.map_err(json_encode_error)?;
-                    let content = if object {
-                        json!(text)
-                    } else {
-                        json!([{"type": "text", "text": text}])
-                    };
+                    let content = encode_tool_outcome(&result.outcome)?;
                     messages.push(
                         json!({"role": "tool", "tool_call_id": result.call_id, "content": content}),
                     );
@@ -395,6 +429,113 @@ pub(super) fn validate_historical_tool_owner(owner: &ExecutionOwner) -> Result<(
         ));
     }
     Ok(())
+}
+
+const MAX_INLINE_IMAGE_BYTES: usize = 20 * 1024 * 1024;
+const MAX_TOOL_RESULT_PARTS: usize = 128;
+
+fn valid_image_media_type(media_type: &str) -> Result<String, Error> {
+    let essence = media_type.split(';').next().unwrap_or_default().trim();
+    let Some(subtype) = essence
+        .strip_prefix("image/")
+        .or_else(|| essence.strip_prefix("IMAGE/"))
+    else {
+        return Err(invalid(
+            "Cohere Chat image media type must start with image/",
+        ));
+    };
+    let valid_subtype = !subtype.is_empty()
+        && subtype.len() <= 127
+        && subtype
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'.' | b'+' | b'_'));
+    if !valid_subtype {
+        return Err(invalid(
+            "Cohere Chat image media type has an invalid subtype",
+        ));
+    }
+    Ok(format!("image/{}", subtype.to_ascii_lowercase()))
+}
+
+fn encode_image_url(media: &MediaPart) -> Result<String, Error> {
+    match &media.data {
+        MediaData::Url(url) => {
+            if url.trim().is_empty() {
+                return Err(invalid("Cohere Chat image URL must not be empty"));
+            }
+            Ok(url.clone())
+        }
+        MediaData::Bytes(bytes) => {
+            if bytes.is_empty() {
+                return Err(invalid("Cohere Chat image bytes must not be empty"));
+            }
+            if bytes.len() > MAX_INLINE_IMAGE_BYTES {
+                return Err(invalid(
+                    "Cohere Chat inline image bytes exceed the 20 MiB limit",
+                ));
+            }
+            let essence = valid_image_media_type(&media.media_type)?;
+            Ok(format!("data:{essence};base64,{}", STANDARD.encode(bytes)))
+        }
+        _ => Err(unsupported("Cohere Chat cannot encode this image source")),
+    }
+}
+
+fn encode_tool_outcome(outcome: &ToolOutcome) -> Result<Value, Error> {
+    match outcome {
+        ToolOutcome::Success { value } => {
+            let text = serde_json::to_string(value).map_err(json_encode_error)?;
+            Ok(if value.is_object() {
+                json!(text)
+            } else {
+                json!([{"type": "text", "text": text}])
+            })
+        }
+        ToolOutcome::Parts { parts } => {
+            if parts.is_empty() {
+                return Err(invalid("Cohere tool result parts must not be empty"));
+            }
+            if parts.len() > MAX_TOOL_RESULT_PARTS {
+                return Err(invalid(
+                    "Cohere tool result parts exceed the maximum part limit",
+                ));
+            }
+            let mut items = Vec::with_capacity(parts.len());
+            for part in parts {
+                items.push(match part {
+                    ToolResultPart::Text { text } => json!({"type": "text", "text": text}),
+                    ToolResultPart::Json { value } => {
+                        if value.is_object() {
+                            json!({"type": "document", "document": {"data": value}})
+                        } else {
+                            let text = serde_json::to_string(value).map_err(json_encode_error)?;
+                            json!({"type": "text", "text": text})
+                        }
+                    }
+                    ToolResultPart::Media(media)
+                        if media
+                            .media_type
+                            .trim_start()
+                            .to_ascii_lowercase()
+                            .starts_with("image/") =>
+                    {
+                        let url = encode_image_url(media)?;
+                        json!({"type": "image_url", "image_url": {"url": url}})
+                    }
+                    _ => {
+                        return Err(unsupported(
+                            "Cohere Chat tool result cannot encode this content part",
+                        ));
+                    }
+                });
+            }
+            Ok(Value::Array(items))
+        }
+        other => {
+            let text = serde_json::to_string(other).map_err(json_encode_error)?;
+            Ok(json!(text))
+        }
+    }
 }
 
 #[derive(Deserialize)]
@@ -510,21 +651,27 @@ impl WireToolCall {
                 "Cohere Chat returned an unsupported tool call type",
             ));
         }
-        let arguments = self.function.arguments.as_deref().unwrap_or_default();
+        let arguments = self
+            .function
+            .arguments
+            .as_deref()
+            .unwrap_or_default()
+            .trim();
         if arguments.len() > siumai_core::DEFAULT_TOOL_INPUT_BYTE_LIMIT {
             return Err(Error::new(
                 ErrorKind::ResponseLimit,
                 "Cohere Chat tool input exceeds the configured contract limit",
             ));
         }
-        // Cohere can omit the argument string for parameterless calls.
+        // Cohere can omit the argument string or send `"null"` for parameterless calls.
         let arguments = if arguments.is_empty() {
             json!({})
         } else {
-            decode_json(
+            let parsed: Value = decode_json(
                 arguments.as_bytes(),
                 "Cohere Chat returned invalid tool arguments",
-            )?
+            )?;
+            if parsed.is_null() { json!({}) } else { parsed }
         };
         ToolCall::local(self.id, self.function.name, arguments).map_err(|source| {
             protocol("Cohere Chat returned an invalid tool call").with_source(source)
@@ -726,7 +873,12 @@ pub(super) fn termination(reason: &str) -> Result<LanguageTermination, Error> {
             ErrorKind::Timeout,
             "Cohere Chat generation timed out",
         )),
-        _ => Err(protocol("Cohere Chat returned an unknown finish reason")),
+        other if other.trim().is_empty() => {
+            Err(protocol("Cohere Chat returned an empty finish reason"))
+        }
+        other => Ok(LanguageTermination::Completed(
+            LanguageCompletionReason::Other(other.to_owned()),
+        )),
     }
 }
 

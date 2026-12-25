@@ -9,12 +9,13 @@ use std::fmt;
 use bytes::Bytes;
 use serde_json::{Map, Value};
 use siumai_core::{
-    ContentPart, Error, ErrorKind, ExecutionOwner, LanguageCompletionReason,
+    Citation, ContentPart, Error, ErrorKind, ExecutionOwner, LanguageCompletionReason,
     LanguageIncompleteReason, LanguageResponse, LanguageStreamEvent, LanguageTermination,
     StreamTerminal, ToolCall, Usage, UsageUpdate, UsageUpdateKind,
 };
 
 use super::response::output_token_limit_reached;
+use crate::bounds::is_http_url;
 use crate::openai_error::SanitizedJsonError;
 use crate::outbound::{
     MAX_OUTPUT_BYTES, MAX_TOOL_CALLS, charge_bytes, generated_identity, json_size,
@@ -31,6 +32,7 @@ const MAX_TOOL_NAME_BYTES: usize = 128;
 const MAX_TOOL_ARGUMENT_BYTES: usize = 1024 * 1024;
 const MAX_TOTAL_TOOL_ARGUMENT_BYTES: usize = 8 * 1024 * 1024;
 const MAX_TERMINAL_DELTA_BYTES: usize = 8 * 1024 * 1024;
+const MAX_CITATIONS: usize = 128;
 
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 enum EncoderLifecycle {
@@ -186,6 +188,8 @@ pub struct ChatCompletionsSseEncoder {
     emitted_refusal: bool,
     tool_calls: BTreeMap<String, ToolCallState>,
     total_tool_argument_bytes: usize,
+    emitted_citations: Vec<Value>,
+    include_usage: bool,
     usage: UsageProjection,
 }
 
@@ -194,6 +198,7 @@ impl fmt::Debug for ChatCompletionsSseEncoder {
         formatter
             .debug_struct("ChatCompletionsSseEncoder")
             .field("lifecycle", &self.lifecycle)
+            .field("include_usage", &self.include_usage)
             .field("tool_calls", &self.tool_calls.len())
             .finish_non_exhaustive()
     }
@@ -216,6 +221,8 @@ impl Default for ChatCompletionsSseEncoder {
             emitted_refusal: false,
             tool_calls: BTreeMap::new(),
             total_tool_argument_bytes: 0,
+            emitted_citations: Vec::new(),
+            include_usage: true,
             usage: UsageProjection::default(),
         }
     }
@@ -225,6 +232,19 @@ impl ChatCompletionsSseEncoder {
     /// Construct an encoder for one logical response stream.
     pub fn new() -> Self {
         Self::default()
+    }
+
+    /// Control whether usage SSE chunks are emitted (defaults to `true`).
+    ///
+    /// Server integrations can pass an inbound request's `include_usage` flag here.
+    pub fn with_include_usage(mut self, include_usage: bool) -> Self {
+        self.include_usage = include_usage;
+        self
+    }
+
+    /// Return whether this encoder emits usage SSE chunks.
+    pub const fn include_usage(&self) -> bool {
+        self.include_usage
     }
 
     /// Encode one canonical stream event into zero or more complete SSE frames.
@@ -268,7 +288,7 @@ impl ChatCompletionsSseEncoder {
             LanguageStreamEvent::ToolResult(_) => Err(unsupported_projection(
                 "tool result events are not assistant Chat Completions output",
             )),
-            LanguageStreamEvent::Citation(_) => Ok(Vec::new()),
+            LanguageStreamEvent::Citation(citation) => self.encode_citation(citation),
             LanguageStreamEvent::ProviderDeferred { .. } => Err(unsupported_projection(
                 "provider-owned stream state cannot be projected into Chat Completions SSE",
             )),
@@ -447,9 +467,27 @@ impl ChatCompletionsSseEncoder {
         self.delta_frame(model, serde_json::json!({"refusal": reason}))
     }
 
+    fn encode_citation(&mut self, citation: &Citation) -> Result<Vec<Bytes>, Error> {
+        let Some(annotation) = encode_url_citation(citation) else {
+            return Ok(Vec::new());
+        };
+        if self.emitted_citations.len() >= MAX_CITATIONS {
+            return Err(response_limit(
+                "Chat Completions citation count exceeded the encoder limit",
+            ));
+        }
+        let frame = self.delta_frame(
+            self.model.as_deref(),
+            serde_json::json!({ "annotations": [annotation.clone()] }),
+        )?;
+        self.check_content_bytes(frame.len())?;
+        self.emitted_citations.push(annotation);
+        Ok(vec![frame])
+    }
+
     fn encode_usage(&mut self, update: &UsageUpdate) -> Result<Vec<Bytes>, Error> {
         let projection = self.usage.merge(update.usage(), update.kind());
-        let frames = if !projection.is_empty() && projection != self.usage {
+        let frames = if self.include_usage && !projection.is_empty() && projection != self.usage {
             vec![self.usage_frame(projection)?]
         } else {
             Vec::new()
@@ -657,7 +695,7 @@ impl ChatCompletionsSseEncoder {
             }]),
             None,
         ))?);
-        if !projection.is_empty() && self.usage != projection {
+        if self.include_usage && !projection.is_empty() && self.usage != projection {
             frames.push(data_frame(&chunk_payload(
                 self.wire_id(),
                 self.created,
@@ -688,9 +726,33 @@ impl ChatCompletionsSseEncoder {
         let mut reasoning_prefix = None;
         let mut refusal_prefix = None;
         let mut emitted_refusal = self.emitted_refusal;
+        let mut remaining_emitted_citations = self.emitted_citations.clone();
+        let mut total_citations = self.emitted_citations.len();
         for part in response.content() {
             let frame = match part {
-                ContentPart::ProviderOpaque(_) | ContentPart::Citation(_) => continue,
+                ContentPart::ProviderOpaque(_) => continue,
+                ContentPart::Citation(citation) => {
+                    let Some(annotation) = encode_url_citation(citation) else {
+                        continue;
+                    };
+                    if let Some(pos) = remaining_emitted_citations
+                        .iter()
+                        .position(|existing| existing == &annotation)
+                    {
+                        remaining_emitted_citations.remove(pos);
+                        continue;
+                    }
+                    if total_citations >= MAX_CITATIONS {
+                        return Err(response_limit(
+                            "Chat Completions citation count exceeded the encoder limit",
+                        ));
+                    }
+                    total_citations += 1;
+                    let frame = self
+                        .delta_frame(model, serde_json::json!({ "annotations": [annotation] }))?;
+                    content_bytes = charge_bytes(content_bytes, frame.len(), MAX_OUTPUT_BYTES)?;
+                    frame
+                }
                 ContentPart::Text { text } => {
                     let suffix = unstreamed_suffix(text_prefix.get_or_insert(&self.text), text)?;
                     if suffix.is_empty() {
@@ -1017,8 +1079,9 @@ fn data_frame(value: &Value) -> Result<Bytes, Error> {
 /// Encode one terminal canonical response as an OpenAI Chat Completions JSON response.
 ///
 /// Text, refusal, and reasoning fragments are concatenated within their respective message
-/// fields. Reasoning uses the `reasoning_content` extension. Native replay and citation data
-/// are omitted. The supplied model is the downstream wire model.
+/// fields. Reasoning uses the `reasoning_content` extension, and URL citations are emitted in
+/// `message.annotations`. Provider-native opaque items are omitted. The supplied model is the
+/// downstream wire model.
 pub fn encode_chat_completions_response(
     response: &LanguageResponse,
     model: &str,
@@ -1030,6 +1093,7 @@ pub fn encode_chat_completions_response(
     let mut content = None::<String>;
     let mut reasoning = None::<String>;
     let mut refusal = None::<String>;
+    let mut annotations = Vec::new();
     let mut tool_calls = Vec::new();
     let mut tool_ids = BTreeSet::new();
     let mut bytes = 0;
@@ -1038,7 +1102,18 @@ pub fn encode_chat_completions_response(
             ContentPart::Text { text } => (&mut content, text.as_str()),
             ContentPart::Reasoning { text } => (&mut reasoning, text.as_str()),
             ContentPart::Refusal { reason } => (&mut refusal, reason.as_deref().unwrap_or("")),
-            ContentPart::ProviderOpaque(_) | ContentPart::Citation(_) => continue,
+            ContentPart::ProviderOpaque(_) => continue,
+            ContentPart::Citation(citation) => {
+                if let Some(annotation) = encode_url_citation(citation) {
+                    if annotations.len() >= MAX_CITATIONS {
+                        return Err(response_limit(
+                            "Chat Completions citation count exceeded the encoder limit",
+                        ));
+                    }
+                    annotations.push(annotation);
+                }
+                continue;
+            }
             ContentPart::ToolCall(call) => {
                 if !tool_ids.insert(call.id()) {
                     return Err(protocol_violation(
@@ -1071,6 +1146,9 @@ pub fn encode_chat_completions_response(
     } else if is_refusal(response.termination()) {
         message["refusal"] = "".into();
     }
+    if !annotations.is_empty() {
+        message["annotations"] = Value::Array(annotations);
+    }
     validate_tool_termination(response.termination(), !tool_calls.is_empty())?;
     if !tool_calls.is_empty() {
         message["tool_calls"] = Value::Array(tool_calls);
@@ -1085,6 +1163,25 @@ pub fn encode_chat_completions_response(
     }
     json_size(&value, MAX_OUTPUT_BYTES)?;
     Ok(value)
+}
+
+fn encode_url_citation(citation: &Citation) -> Option<Value> {
+    let url = citation.url().filter(|url| is_http_url(url))?;
+    let mut inner = Map::new();
+    inner.insert("url".to_string(), Value::String(url.to_owned()));
+    if let Some(title) = citation.title.as_deref() {
+        inner.insert("title".to_string(), Value::String(title.to_owned()));
+    }
+    if let (Some(start), Some(end)) = (citation.start, citation.end)
+        && start <= end
+    {
+        inner.insert("start_index".to_string(), Value::from(start));
+        inner.insert("end_index".to_string(), Value::from(end));
+    }
+    Some(serde_json::json!({
+        "type": "url_citation",
+        "url_citation": Value::Object(inner),
+    }))
 }
 
 fn is_refusal(termination: &LanguageTermination) -> bool {
@@ -2079,5 +2176,75 @@ mod tests {
         encoder
             .finish()
             .expect("terminal stream may finish cleanly");
+    }
+
+    #[test]
+    fn honors_include_usage_and_emits_url_citations_in_sse_and_json() {
+        let citation = Citation {
+            source_id: "src-1".to_string(),
+            title: Some("Example".to_string()),
+            url: Some("https://example.com/docs".to_string()),
+            start: Some(0),
+            end: Some(5),
+            provider: BTreeMap::new(),
+        };
+        let mut encoder = ChatCompletionsSseEncoder::new().with_include_usage(false);
+        assert!(!encoder.include_usage());
+        encoder.encode(&started()).unwrap();
+        let usage_frames = encoder
+            .encode(&LanguageStreamEvent::Usage(UsageUpdate::snapshot(
+                Usage::default().with_input_tokens(10).with_output_tokens(4),
+            )))
+            .unwrap();
+        assert!(usage_frames.is_empty());
+
+        let citation_frames = encoder
+            .encode(&LanguageStreamEvent::Citation(citation.clone()))
+            .unwrap();
+        assert_eq!(citation_frames.len(), 1);
+        let citation_json = frame_json(&citation_frames[0]);
+        assert_eq!(
+            citation_json["choices"][0]["delta"]["annotations"][0],
+            json!({
+                "type": "url_citation",
+                "url_citation": {
+                    "url": "https://example.com/docs",
+                    "title": "Example",
+                    "start_index": 0,
+                    "end_index": 5
+                }
+            })
+        );
+
+        let response = LanguageResponse::completed(
+            vec![
+                ContentPart::text("Hello"),
+                ContentPart::Citation(citation.clone()),
+            ],
+            LanguageCompletionReason::Stop,
+            Usage::default().with_input_tokens(10).with_output_tokens(4),
+        )
+        .unwrap();
+        let terminal_frames = encoder
+            .encode(&LanguageStreamEvent::Terminal(StreamTerminal::Completed {
+                response: Box::new(response.clone()),
+            }))
+            .unwrap();
+        assert!(
+            terminal_frames
+                .iter()
+                .filter(|frame| !is_done(frame))
+                .all(|frame| {
+                    let parsed = frame_json(frame);
+                    parsed.get("usage").is_none()
+                        && parsed["choices"][0]["delta"].get("annotations").is_none()
+                })
+        );
+
+        let wire = encode_chat_completions_response(&response, "gpt-5.6").unwrap();
+        assert_eq!(
+            wire["choices"][0]["message"]["annotations"][0]["url_citation"]["url"],
+            "https://example.com/docs"
+        );
     }
 }

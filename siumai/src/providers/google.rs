@@ -21,14 +21,14 @@ pub use siumai_provider_gemini::{
     GeminiDecodedGenerateContent, GeminiDecodedInteraction, GeminiDownloadUri,
     GeminiEmbeddingContentPart, GeminiEmbeddingModalityUsage, GeminiEmbeddingModel,
     GeminiEmbeddingOptions, GeminiEmbeddingTaskType, GeminiFile, GeminiFileListQuery,
-    GeminiFileName, GeminiFileNameError, GeminiFilePage, GeminiFileProcessingError,
-    GeminiFileSource, GeminiFileState, GeminiFiles, GeminiGenerateContentCacheControl,
-    GeminiGenerateContentCacheControlMode, GeminiGenerateContentControls,
-    GeminiGenerateContentGoogleSearchConfig, GeminiGenerateContentHarmBlockMethod,
-    GeminiGenerateContentHarmBlockThreshold, GeminiGenerateContentHarmCategory,
-    GeminiGenerateContentHostedTool, GeminiGenerateContentMediaProcessing,
-    GeminiGenerateContentMediaProcessingMode, GeminiGenerateContentMediaResolution,
-    GeminiGenerateContentModel, GeminiGenerateContentOptions,
+    GeminiFileName, GeminiFileNameError, GeminiFilePage, GeminiFilePollOptions,
+    GeminiFileProcessingError, GeminiFileSource, GeminiFileState, GeminiFileUploadRequest,
+    GeminiFiles, GeminiGenerateContentCacheControl, GeminiGenerateContentCacheControlMode,
+    GeminiGenerateContentControls, GeminiGenerateContentGoogleSearchConfig,
+    GeminiGenerateContentHarmBlockMethod, GeminiGenerateContentHarmBlockThreshold,
+    GeminiGenerateContentHarmCategory, GeminiGenerateContentHostedTool,
+    GeminiGenerateContentMediaProcessing, GeminiGenerateContentMediaProcessingMode,
+    GeminiGenerateContentMediaResolution, GeminiGenerateContentModel, GeminiGenerateContentOptions,
     GeminiGenerateContentPhishBlockThreshold, GeminiGenerateContentSafetySetting,
     GeminiGenerateContentSearchTypes, GeminiGenerateContentServiceTier,
     GeminiGenerateContentThinking, GeminiGenerateContentThinkingLevel, GeminiGeneratedVideo,
@@ -43,6 +43,7 @@ pub use siumai_provider_gemini::{
     GeminiVeoSource, GeminiVideoModel,
 };
 
+/// Known Google Gemini, embedding, TTS, image, and Veo model constants.
 pub mod models {
     pub use siumai_provider_gemini::{
         GEMINI_2_5_FLASH_PREVIEW_TTS, GEMINI_2_5_PRO_PREVIEW_TTS, GEMINI_3_1_FLASH_IMAGE,
@@ -58,6 +59,7 @@ pub mod models {
     };
 }
 
+/// Typed Google Gemini options for Interactions, Generate Content, embeddings, images, and speech.
 pub mod options {
     pub use siumai_provider_gemini::{
         GeminiEmbeddingOptions, GeminiEmbeddingTaskType, GeminiGenerateContentCacheControl,
@@ -71,9 +73,9 @@ pub mod options {
         GeminiGenerateContentServiceTier, GeminiGenerateContentThinking,
         GeminiGenerateContentThinkingLevel, GeminiImageAspectRatio, GeminiImageOptions,
         GeminiImageSize, GeminiInteractionStorage, GeminiInteractionsControls,
-        GeminiInteractionsHostedTool, GeminiInteractionsOptions, GeminiInteractionsSearchType,
-        GeminiInteractionsServiceTier, GeminiInteractionsVideoProcessing,
-        GeminiInteractionsVideoProcessingMode, GeminiSpeechOptions, GeminiSpeechStyle,
-        GeminiThinkingLevel, GeminiThinkingSummaries,
+        GeminiInteractionsHostedTool, GeminiInteractionsMcpServerTool, GeminiInteractionsOptions,
+        GeminiInteractionsSearchType, GeminiInteractionsServiceTier,
+        GeminiInteractionsVideoProcessing, GeminiInteractionsVideoProcessingMode,
+        GeminiSpeechOptions, GeminiSpeechStyle, GeminiThinkingLevel, GeminiThinkingSummaries,
     };
 }

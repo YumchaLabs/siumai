@@ -281,51 +281,86 @@ impl Drop for LanguageStream {
 /// Debug formatting reports event metadata without exposing content payloads.
 #[non_exhaustive]
 pub enum LanguageStreamEvent {
+    /// Stream metadata observed at the start of generation.
     Started {
+        /// Optional provider-assigned response identifier.
         id: Option<String>,
+        /// Optional upstream-reported model identifier.
         model: Option<ModelId>,
     },
+    /// Beginning of an assistant text content block.
     TextStart {
+        /// Block identifier correlating subsequent deltas and end markers.
         id: String,
     },
+    /// Incremental UTF-8 text chunk for an active text block.
     TextDelta {
+        /// Block identifier matching [`Self::TextStart`].
         id: String,
+        /// Incremental text delta.
         delta: String,
     },
+    /// Completion of an active assistant text block.
     TextEnd {
+        /// Block identifier matching [`Self::TextStart`].
         id: String,
     },
+    /// Beginning of an assistant reasoning/thinking block.
     ReasoningStart {
+        /// Block identifier correlating subsequent reasoning deltas.
         id: String,
     },
+    /// Incremental UTF-8 reasoning text chunk.
     ReasoningDelta {
+        /// Block identifier matching [`Self::ReasoningStart`].
         id: String,
+        /// Incremental reasoning delta.
         delta: String,
     },
+    /// Completion of an active reasoning block.
     ReasoningEnd {
+        /// Block identifier matching [`Self::ReasoningStart`].
         id: String,
     },
+    /// Beginning of streamed argument JSON for a tool call.
     ToolInputStart {
+        /// Tool call or block identifier.
         id: String,
+        /// Name of the tool being invoked.
         name: String,
+        /// Whether the tool is executed locally or by the provider.
         owner: ExecutionOwner,
     },
+    /// Incremental raw JSON fragment for a tool call's arguments.
     ToolInputDelta {
+        /// Tool call or block identifier matching [`Self::ToolInputStart`].
         id: String,
+        /// Raw JSON argument fragment.
         delta: String,
     },
+    /// Complete validated executable local tool call.
     ToolCall(ToolCall),
+    /// Provider-reported tool execution result emitted in-stream.
     ToolResult(ToolResult),
+    /// Source citation emitted during streaming.
     Citation(Citation),
+    /// Safety or policy refusal emitted during streaming.
     Refusal {
+        /// Optional refusal explanation.
         reason: Option<String>,
     },
+    /// Deferred provider-side operation state preserved for replay.
     ProviderDeferred {
+        /// Deferred item identifier.
         id: String,
+        /// Bounded opaque provider state.
         state: OpaqueProviderItem,
     },
+    /// Replay-scoped opaque provider item emitted during streaming.
     ProviderOpaque(OpaqueProviderItem),
+    /// Incremental or cumulative token usage observation.
     Usage(UsageUpdate),
+    /// Unique canonical terminal event closing the stream.
     Terminal(StreamTerminal),
 }
 
@@ -413,6 +448,7 @@ fn debug_delta(
 }
 
 impl LanguageStreamEvent {
+    /// Borrow the terminal outcome if this event is [`Self::Terminal`].
     pub fn terminal(&self) -> Option<&StreamTerminal> {
         match self {
             Self::Terminal(terminal) => Some(terminal),
@@ -425,39 +461,49 @@ impl LanguageStreamEvent {
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum UsageUpdateKind {
+    /// Counts represent cumulative totals observed so far.
     #[default]
     Snapshot,
+    /// Counts represent increments to add to previously observed totals.
     Delta,
 }
 
 /// A provider usage observation with explicit accumulation semantics.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
 pub struct UsageUpdate {
+    /// Whether `usage` is a cumulative snapshot or an additive delta.
     pub kind: UsageUpdateKind,
+    /// Reported token usage dimensions.
     pub usage: Usage,
 }
 
 impl UsageUpdate {
+    /// Construct a [`UsageUpdate`] with an explicit [`UsageUpdateKind`].
     pub fn new(kind: UsageUpdateKind, usage: Usage) -> Self {
         Self { kind, usage }
     }
 
+    /// Construct a cumulative [`UsageUpdateKind::Snapshot`] update.
     pub fn snapshot(usage: Usage) -> Self {
         Self::new(UsageUpdateKind::Snapshot, usage)
     }
 
+    /// Construct an additive [`UsageUpdateKind::Delta`] update.
     pub fn delta(usage: Usage) -> Self {
         Self::new(UsageUpdateKind::Delta, usage)
     }
 
+    /// Return the accumulation semantics of this update.
     pub fn kind(&self) -> UsageUpdateKind {
         self.kind
     }
 
+    /// Borrow the reported [`Usage`] counts.
     pub fn usage(&self) -> &Usage {
         &self.usage
     }
 
+    /// Consume this update and return its [`Usage`].
     pub fn into_usage(self) -> Usage {
         self.usage
     }
@@ -537,21 +583,29 @@ impl StreamTerminal {
     }
 }
 
+/// Violation of the canonical established-stream lifecycle contract.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum StreamContractError {
+    /// A stream or decoder attempted to emit a second terminal event.
     #[error("stream emitted more than one terminal event")]
     DuplicateTerminal,
+    /// A stream or decoder emitted a non-terminal event after its terminal event.
     #[error("stream emitted an event after its terminal event")]
     EventAfterTerminal,
+    /// A protocol decoder received another wire frame after emitting a terminal event.
     #[error("protocol decoder received a frame after its terminal event")]
     FrameAfterTerminal,
+    /// A protocol decoder received another wire frame after `finish()` was called.
     #[error("protocol decoder received a frame after it was finished")]
     FrameAfterFinish,
+    /// `finish()` was invoked more than once on the same protocol decoder.
     #[error("protocol decoder finish was called more than once")]
     DuplicateFinish,
+    /// A completed terminal carried an invalid [`LanguageResponse`].
     #[error("stream terminal contains an invalid language response")]
     InvalidTerminalResponse,
+    /// A failed or cancelled terminal carried an invalid [`PartialLanguageOutput`].
     #[error("stream terminal contains invalid partial language output")]
     InvalidPartialOutput,
 }
@@ -590,6 +644,7 @@ pub struct StreamLifecycle {
 }
 
 impl StreamLifecycle {
+    /// Validate and record a single emitted stream event.
     pub fn record(&mut self, event: &LanguageStreamEvent) -> Result<(), StreamContractError> {
         self.record_all(std::iter::once(event))
     }
@@ -621,6 +676,7 @@ impl StreamLifecycle {
         Ok(())
     }
 
+    /// Return `true` once a canonical terminal event has been recorded.
     pub fn terminal_seen(&self) -> bool {
         self.terminal_seen
     }
@@ -667,10 +723,12 @@ impl DecoderLifecycle {
         Ok(self.events.terminal_seen())
     }
 
+    /// Return `true` once a canonical terminal event has been recorded.
     pub fn terminal_seen(&self) -> bool {
         self.events.terminal_seen()
     }
 
+    /// Return `true` once [`Self::begin_finish`] has been called.
     pub fn finish_seen(&self) -> bool {
         self.finish_seen
     }
@@ -986,7 +1044,8 @@ impl PartialObservation {
         let current_bytes = match &self.parts[index] {
             PartialLanguageOutputPart::Text { text }
             | PartialLanguageOutputPart::Reasoning { text } => text.len(),
-            PartialLanguageOutputPart::Refusal { .. } => return,
+            PartialLanguageOutputPart::Refusal { .. }
+            | PartialLanguageOutputPart::TruncatedToolCall { .. } => return,
         };
         let item_bytes = id
             .len()
@@ -1005,7 +1064,8 @@ impl PartialObservation {
         match &mut self.parts[index] {
             PartialLanguageOutputPart::Text { text }
             | PartialLanguageOutputPart::Reasoning { text } => text.push_str(delta),
-            PartialLanguageOutputPart::Refusal { .. } => {}
+            PartialLanguageOutputPart::Refusal { .. }
+            | PartialLanguageOutputPart::TruncatedToolCall { .. } => {}
         }
     }
 

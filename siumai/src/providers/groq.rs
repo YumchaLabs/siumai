@@ -15,6 +15,7 @@ pub use siumai_providers_compat::groq::{
     GroqUrlAudioRequest,
 };
 
+/// Known Groq language, speech, and transcription model constants.
 pub mod models {
     pub use siumai_providers_compat::groq::models::{
         CURRENT_SPEECH_MODELS, DEFAULT_SPEECH, VERIFIED_ON, language, preview, speech,
@@ -22,6 +23,7 @@ pub mod models {
     };
 }
 
+/// Typed Groq options for language, Responses, and transcription calls.
 pub mod options {
     pub use siumai_providers_compat::groq::{
         GroqLanguageOptions, GroqReasoningEffort, GroqReasoningFormat, GroqResponsesOptions,
@@ -30,6 +32,7 @@ pub mod options {
     };
 }
 
+/// Typed Groq response metadata extensions and remote MCP output helpers.
 pub mod metadata {
     pub use siumai_providers_compat::groq::{
         GroqLanguageMetadata, GroqLanguageResponseExt, GroqMcpOutput, GroqMcpOutputKind,
@@ -37,6 +40,7 @@ pub mod metadata {
     };
 }
 
+/// Groq hosted tools (browser search, code execution, and remote MCP).
 pub mod tools {
     pub use siumai_providers_compat::groq::tools::{
         browser_search, code_execution, responses_browser_search, responses_code_execution,

@@ -239,9 +239,16 @@ async fn macro_factory_exposes_metadata_maps_output_and_reports_live_progress() 
     assert!(binding.strict());
     assert_eq!(binding.input_examples(), &[json!({"count": 1})]);
     assert_eq!(binding.allowed_callers(), &["direct", "code_execution"]);
+    assert_eq!(binding.spec().strict(), Some(true));
+    assert_eq!(binding.spec().input_examples(), &[json!({"count": 1})]);
+    assert_eq!(
+        binding.spec().allowed_callers(),
+        &["direct", "code_execution"]
+    );
     assert_eq!(binding.spec().input_schema()["required"], json!(["count"]));
 
-    let agent = Agent::builder(model_calling("inventory", json!({"count": 1})))
+    let wire_model = model_calling("inventory", json!({"count": 1}));
+    let agent = Agent::builder(wire_model.clone())
         .tool(binding.clone())
         .build()
         .unwrap();
@@ -298,6 +305,18 @@ async fn macro_factory_exposes_metadata_maps_output_and_reports_live_progress() 
     assert_eq!(result.text, "Done");
     assert_eq!(result.steps()[0].index(), step);
     assert_eq!(result.steps()[0].tool_results(), &[completed]);
+
+    let first_request = &wire_model.recorded_requests()[0];
+    assert_eq!(first_request.tools.len(), 1);
+    assert_eq!(first_request.tools[0].strict(), Some(true));
+    assert_eq!(
+        first_request.tools[0].input_examples(),
+        &[json!({"count": 1})]
+    );
+    assert_eq!(
+        first_request.tools[0].allowed_callers(),
+        &["direct", "code_execution"]
+    );
 
     let agent = Agent::builder(model_calling("inventory", json!({"count": 2})))
         .tool(binding)
