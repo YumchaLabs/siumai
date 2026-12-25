@@ -18,6 +18,14 @@ pub const PROTOCOL_ID: &str = "deepgram-prerecorded";
 pub const API_MODE_ID: &str = "prerecorded";
 pub const SPEECH_PROTOCOL_ID: &str = "deepgram-aura-tts";
 pub const SPEECH_API_MODE_ID: &str = "tts";
+#[cfg(feature = "streaming")]
+pub const STREAMING_TRANSCRIPTION_PROTOCOL_ID: &str = "deepgram-streaming";
+#[cfg(feature = "streaming")]
+pub const STREAMING_TRANSCRIPTION_API_MODE_ID: &str = "streaming";
+#[cfg(feature = "streaming")]
+pub const STREAMING_SPEECH_PROTOCOL_ID: &str = "deepgram-aura-ws-tts";
+#[cfg(feature = "streaming")]
+pub const STREAMING_SPEECH_API_MODE_ID: &str = "ws-tts";
 pub const VERIFIED_ON: &str = "2026-12-10";
 pub const API_SOURCE: &str =
     "https://developers.deepgram.com/reference/speech-to-text/listen-pre-recorded";
@@ -134,6 +142,36 @@ impl DeepgramProfile {
 
     pub(crate) fn speech_scope(&self) -> Arc<ProviderScope> {
         self.speech_scope.clone()
+    }
+
+    #[cfg(feature = "streaming")]
+    pub(crate) fn streaming_transcription_scope(
+        &self,
+    ) -> Result<Arc<ProviderScope>, DeepgramProfileError> {
+        let mut scope = ProviderScope::new(self.scope.provider_id().clone())
+            .with_protocol(siumai_core::ProtocolId::new(
+                STREAMING_TRANSCRIPTION_PROTOCOL_ID,
+            )?)
+            .with_api_mode(siumai_core::ApiModeId::new(
+                STREAMING_TRANSCRIPTION_API_MODE_ID,
+            )?);
+        if let Some(platform) = self.scope.platform() {
+            scope = scope.with_platform(platform.clone());
+        }
+        Ok(Arc::new(scope))
+    }
+
+    #[cfg(feature = "streaming")]
+    pub(crate) fn streaming_speech_scope(
+        &self,
+    ) -> Result<Arc<ProviderScope>, DeepgramProfileError> {
+        let mut scope = ProviderScope::new(self.speech_scope.provider_id().clone())
+            .with_protocol(siumai_core::ProtocolId::new(STREAMING_SPEECH_PROTOCOL_ID)?)
+            .with_api_mode(siumai_core::ApiModeId::new(STREAMING_SPEECH_API_MODE_ID)?);
+        if let Some(platform) = self.speech_scope.platform() {
+            scope = scope.with_platform(platform.clone());
+        }
+        Ok(Arc::new(scope))
     }
 }
 

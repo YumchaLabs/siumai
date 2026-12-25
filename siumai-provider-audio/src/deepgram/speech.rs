@@ -51,6 +51,11 @@ impl DeepgramSpeechModel {
         request: &SpeechRequest,
         options: DeepgramSpeechOptions,
     ) -> Result<PreparedSpeechRequest, Error> {
+        if request.instructions().is_some() {
+            return Err(Error::unsupported(
+                "Deepgram Aura speech synthesis does not support free-form instructions",
+            ));
+        }
         if request.language().is_some() {
             return Err(Error::new(
                 ErrorKind::Unsupported,
@@ -400,5 +405,17 @@ mod tests {
             )
             .is_ok()
         );
+
+        let instructions_err = aura
+            .synthesize(
+                SpeechRequest::new("hello")
+                    .unwrap()
+                    .with_instructions("whisper")
+                    .unwrap(),
+                CallOptions::default(),
+            )
+            .await
+            .unwrap_err();
+        assert_eq!(instructions_err.kind(), ErrorKind::Unsupported);
     }
 }

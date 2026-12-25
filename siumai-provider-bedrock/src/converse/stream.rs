@@ -8,8 +8,9 @@ use serde_json::{Value, json};
 use siumai_core::{
     Cancellation, Citation, ContentPart, DEFAULT_OPAQUE_ITEM_LIMIT, DEFAULT_TOOL_INPUT_BYTE_LIMIT,
     DecoderLifecycle, Error, ErrorKind, ExecutionOwner, LanguageStream, LanguageStreamDecoder,
-    LanguageStreamEvent, LanguageTermination, ModelOperation, StreamTerminal, ToolCall, Usage,
-    UsageUpdate, Warning, stream::established_stream,
+    LanguageStreamEvent, LanguageTermination, ModelOperation, PartialLanguageOutput,
+    PartialLanguageOutputPart, PublicDiagnosticText, ResponseDiagnostics, StreamTerminal, ToolCall,
+    Usage, UsageUpdate, Warning, stream::established_stream,
 };
 use siumai_transport::TransportByteStream;
 
@@ -23,6 +24,7 @@ use super::{
     response::{
         CitationWire, Reasoning, ResponseFields, TokenUsage, ToolIdentity, decode_redacted,
         decode_termination, finish_response, native_block_kind, one_member, opaque,
+        validate_redacted_reasoning_data,
     },
 };
 
@@ -175,16 +177,34 @@ impl ConverseDecoder {
                 self.apply_event(kind, payload)?
             }
             Some("exception" | "error") => {
-                let kind = headers
+                let raw_code = headers
                     .exception_type
                     .or(headers.error_code)
-                    .or(headers.event_type)
+                    .or(headers.event_type);
+                let kind = raw_code
                     .and_then(http::aws_error_kind)
                     .unwrap_or(ErrorKind::Provider);
-                return Err(Error::new(
-                    kind,
-                    "Bedrock ConverseStream reported a service failure",
-                ));
+                let mut diagnostics = ResponseDiagnostics::default();
+                let mut has_diagnostics = false;
+                if let Some(code) = raw_code.and_then(http::sanitized_aws_error_code) {
+                    diagnostics = diagnostics.with_provider_code(code);
+                    has_diagnostics = true;
+                }
+                if let Some(request_id) = self
+                    .request_id
+                    .as_deref()
+                    .and_then(|id| PublicDiagnosticText::new(id).ok())
+                {
+                    diagnostics = diagnostics.with_request_id(request_id);
+                    has_diagnostics = true;
+                }
+                let mut error =
+                    Error::new(kind, "Bedrock ConverseStream reported a service failure");
+                if has_diagnostics {
+                    error = error.with_diagnostics(diagnostics);
+                }
+                error = error.with_optional_partial(self.partial_output());
+                return Err(error);
             }
             _ => {
                 return Err(Error::protocol_violation(
@@ -194,6 +214,54 @@ impl ConverseDecoder {
         };
         self.lifecycle.record(&events).map_err(Error::from)?;
         Ok(events)
+    }
+
+    fn partial_output(&self) -> Option<PartialLanguageOutput> {
+        let mut parts = Vec::new();
+        let mut indices = BTreeSet::new();
+        indices.extend(self.completed.keys().copied());
+        indices.extend(self.active.keys().copied());
+        for index in indices {
+            if let Some(completed_parts) = self.completed.get(&index) {
+                for part in completed_parts {
+                    match part {
+                        ContentPart::Text { text } if !text.is_empty() => {
+                            parts.push(PartialLanguageOutputPart::Text { text: text.clone() });
+                        }
+                        ContentPart::Reasoning { text } if !text.is_empty() => {
+                            parts.push(PartialLanguageOutputPart::Reasoning { text: text.clone() });
+                        }
+                        _ => {}
+                    }
+                }
+            }
+            if let Some(block) = self.active.get(&index) {
+                match block {
+                    Block::Text {
+                        text: Some(text), ..
+                    } if !text.is_empty() => {
+                        parts.push(PartialLanguageOutputPart::Text { text: text.clone() });
+                    }
+                    Block::Reasoning(reasoning) if !reasoning.text.is_empty() => {
+                        parts.push(PartialLanguageOutputPart::Reasoning {
+                            text: reasoning.text.clone(),
+                        });
+                    }
+                    Block::Tool { tool, input } => {
+                        parts.push(PartialLanguageOutputPart::TruncatedToolCall {
+                            call_id: Some(tool.tool_use_id.clone()),
+                            name: tool.name.clone(),
+                            raw_arguments: input.clone(),
+                        });
+                    }
+                    _ => {}
+                }
+            }
+        }
+        if parts.is_empty() && self.usage == Usage::default() {
+            return None;
+        }
+        PartialLanguageOutput::new(parts, self.usage.clone()).ok()
     }
 
     fn apply_event(
@@ -505,8 +573,14 @@ impl LanguageStreamDecoder for ConverseDecoder {
         if self.lifecycle.begin_finish().map_err(Error::from)? {
             return Ok(Vec::new());
         }
-        let (termination, fields_at_stop) = self.stop.take().ok_or_else(Error::unexpected_eof)?;
-        let mut fields = self.fields.take().ok_or_else(Error::unexpected_eof)?;
+        let (termination, fields_at_stop) = self
+            .stop
+            .take()
+            .ok_or_else(|| Error::unexpected_eof().with_optional_partial(self.partial_output()))?;
+        let mut fields = self
+            .fields
+            .take()
+            .ok_or_else(|| Error::unexpected_eof().with_optional_partial(self.partial_output()))?;
         fields.additional_model_response_fields = fields_at_stop;
         let content = std::mem::take(&mut self.completed)
             .into_values()
@@ -628,16 +702,19 @@ struct ReasoningBlock {
     text: String,
     signature: String,
     redacted: Vec<u8>,
+    redacted_reasoning: String,
 }
 
 impl ReasoningBlock {
     fn append(&mut self, delta: &Value) -> Result<Option<String>, Error> {
         let (kind, delta) = one_member(delta)?;
-        let delta = delta
-            .as_str()
-            .ok_or_else(|| Error::protocol_violation("invalid Bedrock reasoning delta"))?;
         match kind {
-            "text" | "signature" if self.redacted.is_empty() => {
+            "text" | "signature"
+                if self.redacted.is_empty() && self.redacted_reasoning.is_empty() =>
+            {
+                let delta = delta
+                    .as_str()
+                    .ok_or_else(|| Error::protocol_violation("invalid Bedrock reasoning delta"))?;
                 if self
                     .text
                     .len()
@@ -655,7 +732,14 @@ impl ReasoningBlock {
                     Ok(None)
                 }
             }
-            "redactedContent" if self.text.is_empty() && self.signature.is_empty() => {
+            "redactedContent"
+                if self.text.is_empty()
+                    && self.signature.is_empty()
+                    && self.redacted_reasoning.is_empty() =>
+            {
+                let delta = delta
+                    .as_str()
+                    .ok_or_else(|| Error::protocol_violation("invalid Bedrock reasoning delta"))?;
                 let chunk = decode_redacted(delta)?;
                 if self.redacted.len().saturating_add(chunk.len()) > DEFAULT_OPAQUE_ITEM_LIMIT {
                     return Err(limit(
@@ -665,13 +749,39 @@ impl ReasoningBlock {
                 self.redacted.extend(chunk);
                 Ok(None)
             }
+            "redactedReasoning"
+                if self.text.is_empty()
+                    && self.signature.is_empty()
+                    && self.redacted.is_empty() =>
+            {
+                let chunk = delta
+                    .as_str()
+                    .or_else(|| delta.get("data").and_then(Value::as_str))
+                    .ok_or_else(|| {
+                        Error::protocol_violation("invalid Bedrock redactedReasoning delta")
+                    })?;
+                validate_redacted_reasoning_data(chunk)?;
+                if self.redacted_reasoning.len().saturating_add(chunk.len())
+                    > DEFAULT_OPAQUE_ITEM_LIMIT
+                {
+                    return Err(limit(
+                        "Bedrock redacted reasoning block exceeds its size limit",
+                    ));
+                }
+                self.redacted_reasoning.push_str(chunk);
+                Ok(None)
+            }
             _ => Err(mixed_block()),
         }
     }
 
     fn finish(self) -> Reasoning {
-        if self.redacted.is_empty() {
-            Reasoning::ReasoningText {
+        if !self.redacted_reasoning.is_empty() {
+            Reasoning::RedactedBlock {
+                data: self.redacted_reasoning,
+            }
+        } else if self.redacted.is_empty() {
+            Reasoning::Text {
                 text: self.text,
                 signature: (!self.signature.is_empty()).then_some(self.signature),
             }

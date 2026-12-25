@@ -387,14 +387,17 @@ pub(super) fn valid_tool_id(id: &str) -> bool {
 }
 
 #[derive(Deserialize, Serialize)]
-#[serde(rename_all = "camelCase")]
 pub(super) enum Reasoning {
-    ReasoningText {
+    #[serde(rename = "reasoningText")]
+    Text {
         text: String,
         #[serde(skip_serializing_if = "Option::is_none")]
         signature: Option<String>,
     },
+    #[serde(rename = "redactedContent")]
     RedactedContent(String),
+    #[serde(rename = "redactedReasoning")]
+    RedactedBlock { data: String },
 }
 
 impl Reasoning {
@@ -406,7 +409,10 @@ impl Reasoning {
             Self::RedactedContent(value) => {
                 decode_redacted(value)?;
             }
-            Self::ReasoningText {
+            Self::RedactedBlock { data } => {
+                validate_redacted_reasoning_data(data)?;
+            }
+            Self::Text {
                 signature: Some(signature),
                 ..
             } if signature.is_empty() => {
@@ -422,7 +428,7 @@ impl Reasoning {
     pub(super) fn is_replayable(&self) -> bool {
         !matches!(
             self,
-            Self::ReasoningText {
+            Self::Text {
                 signature: None,
                 ..
             }
@@ -434,7 +440,7 @@ impl Reasoning {
         descriptor: &ModelDescriptor,
     ) -> Result<Vec<ContentPart>, Error> {
         let mut parts = Vec::new();
-        if let Self::ReasoningText { text, .. } = &self
+        if let Self::Text { text, .. } = &self
             && !text.is_empty()
         {
             parts.push(ContentPart::Reasoning { text: text.clone() });
@@ -449,6 +455,18 @@ impl Reasoning {
         }
         Ok(parts)
     }
+}
+
+pub(super) fn validate_redacted_reasoning_data(data: &str) -> Result<(), Error> {
+    if data.is_empty()
+        || data.len() > DEFAULT_OPAQUE_ITEM_LIMIT
+        || data.chars().any(char::is_control)
+    {
+        return Err(Error::protocol_violation(
+            "Bedrock redactedReasoning data is invalid",
+        ));
+    }
+    Ok(())
 }
 
 pub(super) fn decode_redacted(value: &str) -> Result<Vec<u8>, Error> {

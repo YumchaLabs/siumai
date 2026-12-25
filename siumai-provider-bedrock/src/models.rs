@@ -38,6 +38,26 @@ pub const AMAZON_NOVA_CANVAS: &str = "amazon.nova-canvas-v1:0";
 /// Historical Titan Image Generator G1 v2 model ID. AWS ended its lifecycle on 2026-06-30.
 pub const AMAZON_TITAN_IMAGE_GENERATOR_V2: &str = "amazon.titan-image-generator-v2:0";
 
+use crate::BedrockModelFamily;
+
+pub(crate) fn matches_model_prefix(model: &str, base: &str) -> bool {
+    model == base
+        || model
+            .strip_prefix(base)
+            .is_some_and(|rest| rest.starts_with('-') || rest.starts_with(':'))
+}
+
+pub(crate) fn is_claude_model(model: &str, family: Option<BedrockModelFamily>) -> bool {
+    family == Some(BedrockModelFamily::Anthropic) || model.starts_with("anthropic.claude-")
+}
+
+pub(crate) fn is_nova_v1_understanding(model: &str) -> bool {
+    matches!(
+        model,
+        AMAZON_NOVA_LITE | AMAZON_NOVA_MICRO | AMAZON_NOVA_PRO | "amazon.nova-premier-v1:0"
+    )
+}
+
 pub(crate) fn is_known_non_anthropic(model: &str) -> bool {
     matches!(
         model,
@@ -56,6 +76,28 @@ pub(crate) fn is_known_non_anthropic(model: &str) -> bool {
             | AMAZON_NOVA_CANVAS
             | AMAZON_TITAN_IMAGE_GENERATOR_V2
     )
+}
+
+pub(crate) fn supports_strict_tools(model: &str, family: Option<BedrockModelFamily>) -> bool {
+    if family == Some(BedrockModelFamily::AmazonNova) || is_known_non_anthropic(model) {
+        return false;
+    }
+    if [
+        CLAUDE_OPUS_4_7,
+        CLAUDE_OPUS_4_8,
+        CLAUDE_FABLE_5_2,
+        CLAUDE_MYTHOS_5_2,
+        "anthropic.claude-fable-5",
+        "anthropic.claude-fable-5-1",
+        "anthropic.claude-mythos-5",
+        "anthropic.claude-mythos-5-1",
+    ]
+    .into_iter()
+    .any(|known| matches_model_prefix(model, known))
+    {
+        return false;
+    }
+    true
 }
 
 /// Identify the model portion of a documented model ARN or inference profile.

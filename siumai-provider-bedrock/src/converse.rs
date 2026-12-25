@@ -5,7 +5,7 @@ use siumai_core::{
 };
 use siumai_transport::{ProviderTransport, ReplaySafety, RequestPlan};
 
-use crate::{endpoint::is_managed_prompt, http, options::typed_options};
+use crate::{BedrockModelFamily, endpoint::is_managed_prompt, http, options::typed_options};
 
 mod media;
 mod reasoning;
@@ -24,14 +24,25 @@ const EVENTSTREAM: &str = "application/vnd.amazon.eventstream";
 pub struct BedrockLanguageModel {
     descriptor: ModelDescriptor,
     transport: ProviderTransport,
+    family: Option<BedrockModelFamily>,
 }
 
 impl BedrockLanguageModel {
-    pub(crate) fn new(transport: ProviderTransport, descriptor: ModelDescriptor) -> Self {
+    pub(crate) fn new(
+        transport: ProviderTransport,
+        descriptor: ModelDescriptor,
+        family: Option<BedrockModelFamily>,
+    ) -> Self {
         Self {
             descriptor,
             transport,
+            family,
         }
+    }
+
+    /// Return the explicit foundation model family hint configured on this handle, if any.
+    pub const fn model_family(&self) -> Option<BedrockModelFamily> {
+        self.family
     }
 
     fn plan(
@@ -43,6 +54,7 @@ impl BedrockLanguageModel {
         let options_value = typed_options(options, self)?;
         let (body, warnings) = request::encode(
             &self.descriptor,
+            self.family,
             request,
             options_value,
             options.tools_disabled(),

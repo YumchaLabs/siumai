@@ -4,8 +4,8 @@ mod chat;
 pub mod cohere;
 
 pub use chat::{
-    CohereChatOptions, CohereDocument, CohereResponseFormat, CohereSafetyMode, CohereThinking,
-    CohereToolPlan,
+    CohereChatOptions, CohereCitationMode, CohereCitationOptions, CohereDocument,
+    CohereResponseFormat, CohereSafetyMode, CohereThinking, CohereToolPlan,
 };
 
 pub use cohere::{

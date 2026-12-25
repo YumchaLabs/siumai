@@ -8,6 +8,10 @@ use siumai_core::{
     ProviderOptionSelection, ProviderOptions, ProviderRegistration, ProviderRegistrationError,
     ProviderScope, SpeechModelProvider, TranscriptionModelProvider, TypedProviderOptions,
 };
+#[cfg(feature = "streaming")]
+use siumai_core::{StreamingSpeechModelProvider, StreamingTranscriptionModelProvider};
+#[cfg(feature = "streaming")]
+use siumai_transport::AuthApplier;
 use siumai_transport::{
     EndpointConfig, EndpointError, EndpointPolicy, OfficialOrigin, ProviderHttpTransportSettings,
     ProviderTransport, TransportConfigError,
@@ -19,6 +23,10 @@ use crate::deepgram::model::DeepgramTranscriptionModel;
 use crate::deepgram::options::DeepgramTranscriptionOptions;
 use crate::deepgram::profile::{DeepgramProfile, DeepgramProfileError};
 use crate::deepgram::speech::DeepgramSpeechModel;
+#[cfg(feature = "streaming")]
+use crate::deepgram::streaming::{
+    DeepgramStreamingSpeechModel, DeepgramStreamingTranscriptionModel,
+};
 use siumai_compat_core::media::MediaRuntime;
 
 const DEEPGRAM_ORIGIN: &str = "https://api.deepgram.com";
@@ -85,6 +93,50 @@ impl DeepgramProvider {
         self.speech(crate::deepgram::models::DEFAULT_SPEECH)
     }
 
+    /// Create a lightweight streaming transcription handle over Deepgram Live (`/v1/listen`)
+    /// or Flux (`/v2/listen`) WebSockets.
+    #[cfg(feature = "streaming")]
+    pub fn streaming_transcription(
+        &self,
+        model: impl Into<String>,
+    ) -> Result<DeepgramStreamingTranscriptionModel, ModelLookupError> {
+        self.streaming_transcription_model(ModelId::new(model.into())?)
+    }
+
+    /// Construct the canonical streaming transcription family handle.
+    #[cfg(feature = "streaming")]
+    pub fn streaming_transcription_model(
+        &self,
+        model: ModelId,
+    ) -> Result<DeepgramStreamingTranscriptionModel, ModelLookupError> {
+        Ok(DeepgramStreamingTranscriptionModel::new(
+            self.runtime.clone(),
+            model,
+        ))
+    }
+
+    /// Create a lightweight streaming speech synthesis handle over Deepgram Aura WebSocket TTS
+    /// (`/v1/speak`).
+    #[cfg(feature = "streaming")]
+    pub fn streaming_speech(
+        &self,
+        model: impl Into<String>,
+    ) -> Result<DeepgramStreamingSpeechModel, ModelLookupError> {
+        self.streaming_speech_model(ModelId::new(model.into())?)
+    }
+
+    /// Construct the canonical streaming speech family handle.
+    #[cfg(feature = "streaming")]
+    pub fn streaming_speech_model(
+        &self,
+        model: ModelId,
+    ) -> Result<DeepgramStreamingSpeechModel, ModelLookupError> {
+        Ok(DeepgramStreamingSpeechModel::new(
+            self.runtime.clone(),
+            model,
+        ))
+    }
+
     pub fn registration(&self) -> ProviderRegistration {
         self.registration.clone()
     }
@@ -117,6 +169,27 @@ impl SpeechModelProvider for DeepgramProvider {
 
     fn speech_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
         DeepgramProvider::speech_model(self, model)
+    }
+}
+
+#[cfg(feature = "streaming")]
+impl StreamingTranscriptionModelProvider for DeepgramProvider {
+    type Model = DeepgramStreamingTranscriptionModel;
+
+    fn streaming_transcription_model(
+        &self,
+        model: ModelId,
+    ) -> Result<Self::Model, ModelLookupError> {
+        DeepgramProvider::streaming_transcription_model(self, model)
+    }
+}
+
+#[cfg(feature = "streaming")]
+impl StreamingSpeechModelProvider for DeepgramProvider {
+    type Model = DeepgramStreamingSpeechModel;
+
+    fn streaming_speech_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError> {
+        DeepgramProvider::streaming_speech_model(self, model)
     }
 }
 
@@ -185,15 +258,26 @@ impl DeepgramProviderBuilder {
             DeepgramProfile::custom()?
         };
 
+        let auth = self.credential.into_auth();
         let transport = ProviderTransport::builder(endpoint)
-            .with_auth(self.credential.into_auth())
+            .with_auth(auth.clone())
             .with_http_transport_settings(self.http_transport_settings)
             .build()?;
         let instance_id = ProviderInstanceId::new();
+        #[cfg(feature = "streaming")]
+        let streaming_transcription_scope = profile.streaming_transcription_scope()?;
+        #[cfg(feature = "streaming")]
+        let streaming_speech_scope = profile.streaming_speech_scope()?;
         let runtime = Arc::new(ProviderRuntime {
             scope: profile.scope(),
+            #[cfg(feature = "streaming")]
+            streaming_transcription_scope,
+            #[cfg(feature = "streaming")]
+            streaming_speech_scope,
             instance_id: instance_id.clone(),
             transport: transport.clone(),
+            #[cfg(feature = "streaming")]
+            auth,
             default_options,
         });
         let speech_runtime = Arc::new(MediaRuntime {
@@ -240,8 +324,14 @@ impl fmt::Debug for DeepgramProviderBuilder {
 
 pub(crate) struct ProviderRuntime {
     pub(crate) scope: Arc<ProviderScope>,
+    #[cfg(feature = "streaming")]
+    pub(crate) streaming_transcription_scope: Arc<ProviderScope>,
+    #[cfg(feature = "streaming")]
+    pub(crate) streaming_speech_scope: Arc<ProviderScope>,
     pub(crate) instance_id: ProviderInstanceId,
     pub(crate) transport: ProviderTransport,
+    #[cfg(feature = "streaming")]
+    pub(crate) auth: Arc<dyn AuthApplier>,
     default_options: ProviderOptions,
 }
 

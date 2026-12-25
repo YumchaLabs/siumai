@@ -280,7 +280,7 @@ async fn image_failures_preserve_png_bounds_and_never_replay() {
         ),
         (
             "unavailable",
-            503,
+            502,
             json!({"message":"private-image-canary"}),
             ErrorKind::Unavailable,
         ),

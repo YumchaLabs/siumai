@@ -17,6 +17,7 @@ siumai-transport.workspace = true
 siumai-compat-core = { workspace = true, features = ["support"] }
 async-stream.workspace = true
 async-trait.workspace = true
+base64.workspace = true
 bytes.workspace = true
 futures-util.workspace = true
 http.workspace = true

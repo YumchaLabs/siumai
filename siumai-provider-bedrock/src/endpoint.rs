@@ -48,24 +48,45 @@ fn regional_endpoint(service: &str, region: &str) -> Result<EndpointConfig, Bedr
     )?)
 }
 
+pub(crate) fn env_endpoint(raw: &str) -> Result<(EndpointConfig, bool), BedrockConfigError> {
+    let trimmed = raw.trim().trim_end_matches('/');
+    let parsed =
+        url::Url::parse(trimmed).map_err(|_| siumai_transport::EndpointError::InvalidUrl)?;
+    let is_official_aws = parsed.scheme() == "https"
+        && parsed.path().is_empty()
+        && parsed.query().is_none()
+        && parsed.fragment().is_none()
+        && parsed.host_str().is_some_and(host_has_aws_bedrock_label);
+    if is_official_aws {
+        let endpoint = EndpointConfig::official(trimmed, OfficialOrigin::new(trimmed)?)?;
+        return Ok((endpoint, true));
+    }
+    let endpoint = EndpointConfig::public_custom(trimmed)?;
+    Ok((endpoint, false))
+}
+
 pub(crate) fn is_aws_bedrock_endpoint(endpoint: &EndpointConfig) -> bool {
     endpoint.policy().official_origin().is_some()
-        || aws_endpoint_labels(endpoint).any(|label| {
-            matches!(
-                label,
-                "bedrock"
-                    | "bedrock-fips"
-                    | "bedrock-runtime"
-                    | "bedrock-runtime-fips"
-                    | "bedrock-mantle"
-                    | "bedrock-agent-runtime"
-                    | "bedrock-agent-runtime-fips"
-            )
-        })
+        || host_has_aws_bedrock_label(endpoint.audience().host())
+}
+
+fn host_has_aws_bedrock_label(host: &str) -> bool {
+    aws_host_labels(host).any(|label| {
+        matches!(
+            label,
+            "bedrock"
+                | "bedrock-fips"
+                | "bedrock-runtime"
+                | "bedrock-runtime-fips"
+                | "bedrock-mantle"
+                | "bedrock-agent-runtime"
+                | "bedrock-agent-runtime-fips"
+        )
+    })
 }
 
 pub(crate) fn is_aws_rerank_endpoint(endpoint: &EndpointConfig) -> bool {
-    aws_endpoint_labels(endpoint).any(|label| {
+    aws_host_labels(endpoint.audience().host()).any(|label| {
         matches!(
             label,
             "bedrock-agent-runtime" | "bedrock-agent-runtime-fips"
@@ -73,8 +94,7 @@ pub(crate) fn is_aws_rerank_endpoint(endpoint: &EndpointConfig) -> bool {
     })
 }
 
-fn aws_endpoint_labels(endpoint: &EndpointConfig) -> impl Iterator<Item = &str> {
-    let host = endpoint.audience().host();
+fn aws_host_labels(host: &str) -> impl Iterator<Item = &str> {
     [
         ".amazonaws.com",
         ".amazonaws.com.cn",

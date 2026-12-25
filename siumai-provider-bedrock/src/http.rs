@@ -146,20 +146,24 @@ pub(crate) fn response_error(status: StatusCode, headers: &ResponseHeaders, body
             _ => ErrorKind::Provider,
         });
     let mut diagnostics = headers.diagnostics().with_status(status.as_u16());
-    if let Some(code) = code
-        .map(aws_error_code)
-        .filter(|code| {
-            !code.is_empty()
-                && code.len() <= 128
-                && code
-                    .bytes()
-                    .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
-        })
-        .and_then(|code| siumai_core::PublicDiagnosticText::new(code).ok())
-    {
+    if let Some(code) = code.and_then(sanitized_aws_error_code) {
         diagnostics = diagnostics.with_provider_code(code);
     }
     Error::new(kind, "Amazon Bedrock rejected the request").with_diagnostics(diagnostics)
+}
+
+pub(crate) fn sanitized_aws_error_code(raw: &str) -> Option<siumai_core::PublicDiagnosticText> {
+    let code = aws_error_code(raw);
+    if !code.is_empty()
+        && code.len() <= 128
+        && code
+            .bytes()
+            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_' | b'.'))
+    {
+        siumai_core::PublicDiagnosticText::new(code).ok()
+    } else {
+        None
+    }
 }
 
 fn error_type(headers: &HeaderMap) -> Option<&str> {

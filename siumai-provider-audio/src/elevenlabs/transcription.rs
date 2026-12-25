@@ -761,7 +761,7 @@ mod tests {
             .unwrap()
             .transcribe(
                 TranscriptionRequest::new(vec![1_u8, 2, 3], "audio/mpeg").unwrap(),
-                CallOptions::default(),
+                CallOptions::default().without_retry(),
             )
             .await
             .unwrap_err();

@@ -384,7 +384,7 @@ impl DeepgramSpeechOptions {
 impl TypedProviderOptions for DeepgramSpeechOptions {
     const NAMESPACE: &'static str = "deepgram";
     const MODEL_FAMILY: ModelFamily = ModelFamily::Speech;
-    const API_MODE: Option<&'static str> = Some(super::profile::SPEECH_API_MODE_ID);
+    const API_MODE: Option<&'static str> = None;
 
     fn validate(&self) -> Result<(), ProviderOptionError> {
         if self.bit_rate == Some(0) {

@@ -1608,8 +1608,8 @@ async fn cited_documents_use_utf8_only_for_plain_text() {
     Mock::given(path("/model/anthropic.claude-sonnet-5-6/converse"))
         .and(body_json(json!({"messages":[{"role":"user","content":[{"text":"read"},
             {"document":{"format":"txt","name":"document","citations":{"enabled":true},"source":{"text":"café"}}},
-            {"document":{"format":"txt","name":"document","source":{"bytes":"/w=="}}},
-            {"document":{"format":"pdf","name":"document","citations":{"enabled":true},"source":{"bytes":"Aw=="}}}]}]})))
+            {"document":{"format":"txt","name":"document-2","source":{"bytes":"/w=="}}},
+            {"document":{"format":"pdf","name":"document-3","citations":{"enabled":true},"source":{"bytes":"Aw=="}}}]}]})))
         .respond_with(text_response()).expect(1).mount(&server).await;
     model
         .generate(
@@ -1764,4 +1764,522 @@ async fn empty_blocks_do_not_break_buffered_or_streamed_second_turns() {
             .await
             .unwrap();
     }
+}
+
+#[tokio::test]
+async fn claude_5_6_thinking_display_between_tools_and_cache_checkpoints() {
+    use siumai_provider_bedrock::BedrockThinkingDisplay;
+
+    let server = MockServer::start().await;
+    let provider = custom_provider(&server);
+
+    let opus = provider.language(models::CLAUDE_OPUS_5_6).unwrap();
+    let sonnet = provider.language(models::CLAUDE_SONNET_5_6).unwrap();
+
+    // Adaptive thinking + omitted display on Claude Opus 5.6
+    let omitted = BedrockConverseOptions::default()
+        .with_adaptive_thinking(Some(BedrockReasoningEffort::High))
+        .with_thinking_display(BedrockThinkingDisplay::Omitted);
+    Mock::given(path("/model/anthropic.claude-opus-5-6/converse"))
+        .and(body_json(json!({
+            "messages": [{"role":"user","content":[{"text":"fixture prompt"}]}],
+            "additionalModelRequestFields": {
+                "thinking": {"type": "adaptive", "display": "omitted"},
+                "output_config": {"effort": "high"}
+            }
+        })))
+        .respond_with(text_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+    opus.generate(
+        prompt().with_reasoning(ReasoningEffort::High),
+        CallOptions::default()
+            .with_provider_options_for(&opus, &omitted)
+            .unwrap(),
+    )
+    .await
+    .unwrap();
+
+    // between_tools mode on Claude Sonnet 5.6
+    let between_tools = BedrockConverseOptions::default().with_between_tools_thinking();
+    Mock::given(path("/model/anthropic.claude-sonnet-5-6/converse"))
+        .and(body_json(json!({
+            "messages": [{"role":"user","content":[{"text":"fixture prompt"}]}],
+            "additionalModelRequestFields": {"thinking": {"type": "between_tools"}}
+        })))
+        .respond_with(text_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+    sonnet
+        .generate(
+            prompt(),
+            CallOptions::default()
+                .with_provider_options_for(&sonnet, &between_tools)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Manual thinking + summarized display on Claude Sonnet 4.6
+    let sonnet46 = provider.language(models::CLAUDE_SONNET_4_6).unwrap();
+    let mut manual_summarized =
+        BedrockConverseOptions::default().with_thinking_display(BedrockThinkingDisplay::Summarized);
+    manual_summarized.reasoning = Some(BedrockReasoningConfig::BudgetTokens(1024));
+    Mock::given(path("/model/anthropic.claude-sonnet-4-6/converse"))
+        .and(body_json(json!({
+            "messages": [{"role":"user","content":[{"text":"fixture prompt"}]}],
+            "additionalModelRequestFields": {
+                "thinking": {"type": "enabled", "budget_tokens": 1024, "display": "summarized"}
+            }
+        })))
+        .respond_with(text_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+    sonnet46
+        .generate(
+            prompt(),
+            CallOptions::default()
+                .with_provider_options_for(&sonnet46, &manual_summarized)
+                .unwrap(),
+        )
+        .await
+        .unwrap();
+
+    // Claude 5.6 rejects disabled thinking, manual budget, and >4 cache checkpoints
+    for model in [&opus, &sonnet] {
+        assert_eq!(
+            model
+                .generate(
+                    prompt().with_reasoning(ReasoningEffort::None),
+                    CallOptions::default()
+                )
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        let mut manual = BedrockConverseOptions::default();
+        manual.reasoning = Some(BedrockReasoningConfig::BudgetTokens(1024));
+        assert_eq!(
+            model
+                .generate(
+                    prompt(),
+                    CallOptions::default()
+                        .with_provider_options(&manual)
+                        .unwrap()
+                )
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::Unsupported
+        );
+        let five_checkpoints = LanguageRequest::new(vec![
+            Message::user_parts(
+                std::iter::repeat_with(|| {
+                    MessagePart::text("x")
+                        .with_provider_annotation(&BedrockCachePoint::default())
+                        .unwrap()
+                })
+                .take(5),
+            )
+            .unwrap(),
+        ]);
+        assert_eq!(
+            model
+                .generate(five_checkpoints, CallOptions::default())
+                .await
+                .unwrap_err()
+                .kind(),
+            ErrorKind::InvalidInput
+        );
+    }
+    assert_eq!(server.received_requests().await.unwrap().len(), 3);
+}
+
+#[tokio::test]
+async fn language_with_family_resolves_portable_reasoning_and_top_k_for_arns() {
+    use siumai_provider_bedrock::BedrockModelFamily;
+
+    let server = MockServer::start().await;
+    let provider = custom_provider(&server);
+    let arn = "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/myprofile123";
+    let encoded_path = "/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Aapplication-inference-profile%2Fmyprofile123/converse";
+
+    // Contradictory family hint fails synchronously
+    assert!(
+        provider
+            .language_with_family(models::AMAZON_NOVA_LITE, BedrockModelFamily::Anthropic)
+            .is_err()
+    );
+    assert!(
+        provider
+            .language_with_family(models::CLAUDE_OPUS_5_6, BedrockModelFamily::AmazonNova)
+            .is_err()
+    );
+
+    let claude_arn = provider
+        .language_with_family(arn, BedrockModelFamily::Anthropic)
+        .unwrap();
+    assert_eq!(
+        claude_arn.model_family(),
+        Some(BedrockModelFamily::Anthropic)
+    );
+    Mock::given(path(encoded_path))
+        .and(body_json(json!({
+            "messages": [{"role":"user","content":[{"text":"fixture prompt"}]}],
+            "additionalModelRequestFields": {
+                "thinking": {"type": "adaptive"},
+                "output_config": {"effort": "high"},
+                "top_k": 40
+            }
+        })))
+        .respond_with(text_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+    claude_arn
+        .generate(
+            prompt()
+                .with_reasoning(ReasoningEffort::High)
+                .with_top_k(40),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+
+    let nova_arn = provider
+        .language_with_family(
+            "arn:aws:bedrock:us-east-1:123456789012:application-inference-profile/novaprofile",
+            BedrockModelFamily::AmazonNova,
+        )
+        .unwrap();
+    Mock::given(path(
+        "/model/arn%3Aaws%3Abedrock%3Aus-east-1%3A123456789012%3Aapplication-inference-profile%2Fnovaprofile/converse",
+    ))
+    .and(body_json(json!({
+        "messages": [{"role":"user","content":[{"text":"fixture prompt"}]}],
+        "additionalModelRequestFields": {
+            "reasoningConfig": {"type": "enabled", "maxReasoningEffort": "medium"},
+            "inferenceConfig": {"topK": 32}
+        }
+    })))
+    .respond_with(text_response())
+    .expect(1)
+    .mount(&server)
+    .await;
+    nova_arn
+        .generate(
+            prompt()
+                .with_reasoning(ReasoningEffort::Medium)
+                .with_top_k(32),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+}
+
+#[tokio::test]
+async fn media_deduplicates_document_names_and_supports_video_and_s3_locations() {
+    use siumai_provider_bedrock::BedrockS3SourceAnnotation;
+
+    let server = MockServer::start().await;
+    let model = custom_provider(&server)
+        .language(models::CLAUDE_SONNET_5_6)
+        .unwrap();
+
+    let s3_owner = BedrockS3SourceAnnotation::new().with_bucket_owner("123456789012");
+    let request = LanguageRequest::new(vec![
+        Message::user_parts([
+            MessagePart::text("inspect all media"),
+            MessagePart::pdf_bytes(vec![1_u8]),
+            MessagePart::pdf_bytes(vec![2_u8]),
+            MessagePart::new(ContentPart::Media(
+                MediaPart::bytes("application/pdf", vec![3_u8]).with_name("report.pdf"),
+            )),
+            MessagePart::new(ContentPart::Media(
+                MediaPart::bytes("application/pdf", vec![4_u8]).with_name("report.pdf"),
+            )),
+            MessagePart::file_bytes("video/mp4", vec![5_u8, 6_u8]),
+            MessagePart::new(ContentPart::Media(MediaPart::url(
+                "video/quicktime",
+                "s3://media-bucket/clips/demo.mov",
+            )))
+            .with_provider_annotation(&s3_owner)
+            .unwrap(),
+            MessagePart::new(ContentPart::Media(MediaPart::url(
+                "image/png",
+                "s3://media-bucket/img/frame.png",
+            ))),
+        ])
+        .unwrap(),
+    ]);
+
+    Mock::given(path("/model/anthropic.claude-sonnet-5-6/converse"))
+        .and(body_json(json!({
+            "messages": [{
+                "role": "user",
+                "content": [
+                    {"text": "inspect all media"},
+                    {"document": {"format": "pdf", "name": "document", "source": {"bytes": "AQ=="}}},
+                    {"document": {"format": "pdf", "name": "document-2", "source": {"bytes": "Ag=="}}},
+                    {"document": {"format": "pdf", "name": "report pdf", "source": {"bytes": "Aw=="}}},
+                    {"document": {"format": "pdf", "name": "report pdf-2", "source": {"bytes": "BA=="}}},
+                    {"video": {"format": "mp4", "source": {"bytes": "BQY="}}},
+                    {"video": {"format": "mov", "source": {"s3Location": {"uri": "s3://media-bucket/clips/demo.mov", "bucketOwner": "123456789012"}}}},
+                    {"image": {"format": "png", "source": {"s3Location": {"uri": "s3://media-bucket/img/frame.png"}}}}
+                ]
+            }]
+        })))
+        .respond_with(text_response())
+        .expect(1)
+        .mount(&server)
+        .await;
+    model
+        .generate(request, CallOptions::default())
+        .await
+        .unwrap();
+
+    // Ordinary HTTP(S) URLs remain rejected with Unsupported
+    let http_video = LanguageRequest::new(vec![
+        Message::user_parts([MessagePart::new(ContentPart::Media(MediaPart::url(
+            "video/mp4",
+            "https://example.invalid/clip.mp4",
+        )))])
+        .unwrap(),
+    ]);
+    assert_eq!(
+        model
+            .generate(http_video, CallOptions::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unsupported
+    );
+
+    // Invalid S3 bucket owner rejected by annotation validation
+    assert!(
+        MessagePart::new(ContentPart::Media(MediaPart::url(
+            "image/png",
+            "s3://media-bucket/img/frame.png",
+        )))
+        .with_provider_annotation(&BedrockS3SourceAnnotation::new().with_bucket_owner("bad"))
+        .is_err()
+    );
+}
+
+#[tokio::test]
+async fn tool_outcome_parts_strict_tools_generation_controls_and_redacted_reasoning() {
+    use siumai_core::ToolResultPart;
+
+    let server = MockServer::start().await;
+    let provider = custom_provider(&server);
+    let claude = provider.language(models::CLAUDE_SONNET_5_6).unwrap();
+
+    let strict_tool = ToolSpec::new(
+        "inspect",
+        Some("Inspect data".to_owned()),
+        json!({
+            "type": "object",
+            "properties": {"id": {"type": "string"}},
+            "required": ["id"],
+            "additionalProperties": false
+        }),
+    )
+    .unwrap()
+    .with_strict(true);
+
+    let assistant = Message::assistant_parts([ContentPart::ToolCall(
+        ToolCall::local("call-parts", "inspect", json!({"id": "1"})).unwrap(),
+    )])
+    .unwrap();
+    let multimodal_result = Message::tool_result(ToolResult {
+        call_id: "call-parts".to_owned(),
+        name: "inspect".to_owned(),
+        outcome: ToolOutcome::parts(vec![
+            ToolResultPart::text("summary"),
+            ToolResultPart::json(json!({"ok": true})),
+            ToolResultPart::media(MediaPart::bytes("image/png", STANDARD.decode(PNG).unwrap())),
+            ToolResultPart::media(MediaPart::bytes("application/pdf", vec![9_u8])),
+        ]),
+    });
+
+    let redacted_reasoning =
+        json!({"reasoningContent": {"redactedReasoning": {"data": "opaque-redacted-payload"}}});
+    Mock::given(path("/model/anthropic.claude-sonnet-5-6/converse"))
+        .and(body_json(json!({
+            "messages": [
+                {"role": "user", "content": [{"text": "go"}]},
+                {"role": "assistant", "content": [{"toolUse": {"toolUseId": "call-parts", "name": "inspect", "input": {"id": "1"}}}]},
+                {"role": "user", "content": [{
+                    "toolResult": {
+                        "toolUseId": "call-parts",
+                        "content": [
+                            {"text": "summary"},
+                            {"json": {"ok": true}},
+                            {"image": {"format": "png", "source": {"bytes": PNG}}},
+                            {"document": {"format": "pdf", "name": "document", "source": {"bytes": "CQ=="}}}
+                        ]
+                    }
+                }]}
+            ],
+            "toolConfig": {
+                "tools": [{
+                    "toolSpec": {
+                        "name": "inspect",
+                        "description": "Inspect data",
+                        "strict": true,
+                        "inputSchema": {
+                            "json": {
+                                "type": "object",
+                                "properties": {"id": {"type": "string"}},
+                                "required": ["id"],
+                                "additionalProperties": false
+                            }
+                        }
+                    }
+                }]
+            },
+            "additionalModelRequestFields": {"top_k": 25}
+        })))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "output": {
+                "message": {
+                    "role": "assistant",
+                    "content": [redacted_reasoning, {"text": "done"}]
+                }
+            },
+            "stopReason": "end_turn"
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let response = claude
+        .generate(
+            LanguageRequest::new(vec![Message::user("go"), assistant, multimodal_result])
+                .with_tools([strict_tool.clone()])
+                .with_top_k(25),
+            CallOptions::default(),
+        )
+        .await
+        .unwrap();
+    assert_eq!(response.output_text().as_deref(), Some("done"));
+    assert!(matches!(
+        &response.content()[0],
+        ContentPart::ProviderOpaque(item)
+            if item.data()["redactedReasoning"]["data"] == "opaque-redacted-payload"
+    ));
+
+    // Presence / frequency penalties are rejected explicitly instead of silently dropped
+    assert_eq!(
+        claude
+            .generate(prompt().with_presence_penalty(0.5), CallOptions::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unsupported
+    );
+    assert_eq!(
+        claude
+            .generate(prompt().with_frequency_penalty(0.5), CallOptions::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unsupported
+    );
+
+    // Strict tool without additionalProperties: false fails validation
+    let open_strict_tool = ToolSpec::new("open", None, json!({"type": "object"}))
+        .unwrap()
+        .with_strict(true);
+    assert_eq!(
+        claude
+            .generate(
+                prompt().with_tools([open_strict_tool]),
+                CallOptions::default()
+            )
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::InvalidInput
+    );
+
+    // Nova rejects strict: true
+    let nova = provider.language(models::AMAZON_NOVA_LITE).unwrap();
+    assert_eq!(
+        nova.generate(prompt().with_tools([strict_tool]), CallOptions::default())
+            .await
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Unsupported
+    );
+}
+
+#[tokio::test]
+async fn stream_errors_preserve_provider_code_request_id_and_truncated_tool_partial() {
+    use siumai_core::PartialLanguageOutputPart;
+
+    let server = MockServer::start().await;
+    let model = custom_provider(&server)
+        .language(models::CLAUDE_SONNET_5_6)
+        .unwrap();
+
+    let body = [
+        event("messageStart", json!({"role": "assistant"})),
+        event(
+            "contentBlockDelta",
+            json!({"contentBlockIndex": 0, "delta": {"text": "partial text"}}),
+        ),
+        event("contentBlockStop", json!({"contentBlockIndex": 0})),
+        event(
+            "contentBlockStart",
+            json!({"contentBlockIndex": 1, "start": {"toolUse": {"toolUseId": "call-cut", "name": "lookup"}}}),
+        ),
+        event(
+            "contentBlockDelta",
+            json!({"contentBlockIndex": 1, "delta": {"toolUse": {"input": "{\"q\":\"par"}}}),
+        ),
+        exception("exception", ":exception-type", "throttlingException"),
+    ]
+    .concat();
+
+    Mock::given(path("/model/anthropic.claude-sonnet-5-6/converse-stream"))
+        .respond_with(stream_response(body).insert_header("x-amzn-requestid", "req-stream-err-1"))
+        .expect(1)
+        .mount(&server)
+        .await;
+
+    let events = model
+        .stream(prompt(), CallOptions::default())
+        .await
+        .unwrap()
+        .collect::<Vec<_>>()
+        .await;
+
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+        error,
+        partial: Some(partial),
+    })) = events.last()
+    else {
+        panic!("expected failed stream terminal with partial output: {events:?}");
+    };
+    assert_eq!(error.kind(), ErrorKind::RateLimited);
+    assert_eq!(error.provider_code(), Some("throttlingException"));
+    assert_eq!(error.request_id(), Some("req-stream-err-1"));
+    assert!(error.partial().is_some());
+    assert_eq!(
+        error.partial().unwrap().output_text().as_deref(),
+        Some("partial text")
+    );
+    assert_eq!(partial.output_text().as_deref(), Some("partial text"));
+    assert!(partial.content().iter().any(|part| matches!(
+        part,
+        PartialLanguageOutputPart::TruncatedToolCall { call_id, name, raw_arguments }
+            if call_id.as_deref() == Some("call-cut")
+                && name == "lookup"
+                && raw_arguments == "{\"q\":\"par"
+    )));
 }
