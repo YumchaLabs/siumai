@@ -211,18 +211,17 @@ pub fn decode_responses_request(body: &[u8]) -> Result<DecodedResponsesRequest, 
         None => {}
     }
     let mut request = LanguageRequest::new(messages);
-    request.generation = GenerationConfig {
-        max_output_tokens: wire.max_output_tokens,
-        temperature: wire.temperature,
-        top_p: wire.top_p,
-        reasoning: wire
-            .reasoning
-            .as_ref()
-            .and_then(|value| value.effort.as_deref())
-            .map(reasoning_effort)
-            .transpose()?,
-        ..GenerationConfig::default()
-    };
+    let mut generation = GenerationConfig::default();
+    generation.max_output_tokens = wire.max_output_tokens;
+    generation.temperature = wire.temperature;
+    generation.top_p = wire.top_p;
+    generation.reasoning = wire
+        .reasoning
+        .as_ref()
+        .and_then(|value| value.effort.as_deref())
+        .map(reasoning_effort)
+        .transpose()?;
+    request.generation = generation;
     for tool in wire.tools.unwrap_or_default() {
         let fields = object(&tool)?;
         if required_string(fields, "type")? != "function" {

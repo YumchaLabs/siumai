@@ -4,6 +4,7 @@
 #![deny(unsafe_code)]
 
 pub mod annotations;
+pub mod audio_stream;
 pub mod catalog;
 pub mod error;
 pub mod experimental;
@@ -27,6 +28,13 @@ pub use annotations::{
     ProviderAnnotation, ProviderAnnotationBudget, ProviderAnnotationError, ProviderAnnotationKind,
     ProviderAnnotationTarget, ProviderAnnotations, ToolAnnotationTarget, ToolAnnotations,
     TypedProviderAnnotation,
+};
+pub use audio_stream::{
+    AudioChunkStream, CollectedSpeechStream, SpeechStream, SpeechStreamCompletion,
+    SpeechStreamEvent, SpeechStreamTerminal, StreamingSpeechModel, StreamingTranscriptionModel,
+    StreamingTranscriptionRequest, TranscriptionStream, TranscriptionStreamCompletion,
+    TranscriptionStreamEvent, TranscriptionStreamTerminal, established_speech_stream,
+    established_transcription_stream,
 };
 pub use catalog::{
     ConnectionProbe, DEFAULT_MODEL_LIST_MAX_CURSOR_BYTES, DEFAULT_MODEL_LIST_MAX_MODELS,
@@ -78,7 +86,7 @@ pub use model::{
     VideoJobStatus, VideoModel, VideoPollOptions, VideoRequest, cosine_similarity,
 };
 pub use options::{
-    CallOptions, CallOptionsError, Cancellation, MAX_PROVIDER_OPTION_ENTRIES,
+    CallOptions, CallOptionsError, Cancellation, MAX_CALL_HEADERS, MAX_PROVIDER_OPTION_ENTRIES,
     MAX_PROVIDER_OPTION_TARGETS, MAX_PROVIDER_OPTION_TOTAL_BYTES, ProviderOptionBindingRequirement,
     ProviderOptionError, ProviderOptionPatch, ProviderOptionSelection, ProviderOptionTarget,
     ProviderOptions, RetryIntent, TypedProviderOptions,
@@ -98,7 +106,8 @@ pub use provider::{
     NativeSurfaceId, PlatformId, ProfileId, ProtocolContractId, ProtocolId, Provider, ProviderId,
     ProviderInstanceId, ProviderRegistration, ProviderRegistrationError, ProviderScope,
     ReplayAudience, ReplayDomain, ReplayDomainId, RerankModelProvider, RouteId,
-    SpeechModelProvider, TranscriptionModelProvider, VideoModelProvider,
+    SpeechModelProvider, StreamingSpeechModelProvider, StreamingTranscriptionModelProvider,
+    TranscriptionModelProvider, VideoModelProvider,
 };
 pub use stream::{
     DecoderLifecycle, LanguageStream, LanguageStreamDecoder, LanguageStreamEvent,
@@ -106,7 +115,8 @@ pub use stream::{
 };
 pub use tool::{
     DEFAULT_TOOL_INPUT_BYTE_LIMIT, ExecutionOwner, InvalidToolCall, InvalidToolInput,
-    InvalidToolSpec, ToolBindingIdentity, ToolCall, ToolCallParts, ToolInput, ToolOutcome,
-    ToolResult, ToolSpec, ToolSpecParts,
+    InvalidToolSpec, MAX_TOOL_ALLOWED_CALLERS, MAX_TOOL_INPUT_EXAMPLES,
+    MAX_TOOL_INPUT_EXAMPLES_BYTES, ToolBindingIdentity, ToolCall, ToolCallParts, ToolInput,
+    ToolOutcome, ToolResult, ToolResultPart, ToolSpec, ToolSpecParts,
 };
 pub use usage::{Usage, UsageValue};

@@ -23,6 +23,7 @@ use tokio::sync::{OwnedSemaphorePermit, Semaphore};
 
 use crate::auth::{AuthApplier, AuthContext, AuthRefresh, NoAuth, append_credential_query};
 use crate::endpoint::{EndpointConfig, Resolver as ProviderResolver, SystemResolver};
+use crate::replay::{is_common_credential_header, is_transport_controlled};
 use crate::settings::ProviderHttpTransportSettings;
 use crate::{
     EndpointError, HttpTransportRoute, ReplaySafety, RequestBuildError, RequestPlan,
@@ -475,15 +476,11 @@ impl ProviderTransport {
             .retry_policy()
             .max_attempts();
         let caller_maximum_attempts = options.retry().maximum_attempts();
-        let (maximum_attempts, budget_limit) = if !plan.replay_safety().permits_replay() {
-            (1, RetryLimit::ReplaySafety)
-        } else {
-            match caller_maximum_attempts {
-                Some(maximum) if maximum < provider_maximum_attempts => {
-                    (maximum, RetryLimit::CallerCap)
-                }
-                _ => (provider_maximum_attempts, RetryLimit::ProviderPolicy),
+        let (maximum_attempts, budget_limit) = match caller_maximum_attempts {
+            Some(maximum) if maximum < provider_maximum_attempts => {
+                (maximum, RetryLimit::CallerCap)
             }
+            _ => (provider_maximum_attempts, RetryLimit::ProviderPolicy),
         };
         self.observe(TransportEvent::AttemptBudgetResolved {
             call_id,
@@ -500,6 +497,14 @@ impl ProviderTransport {
             .prepare(self.inner.http_transport_settings.limits())
             .map_err(request_build_error)
             .map_err(|error| self.finish_attempt_loop_error(call_id, 0, error))?;
+        let base_headers = merge_request_headers(
+            self.inner.http_transport_settings.default_headers(),
+            options.headers(),
+            &prepared.headers,
+            self.inner.http_transport_settings.limits(),
+        )
+        .map_err(request_build_error)
+        .map_err(|error| self.finish_attempt_loop_error(call_id, 0, error))?;
         let url = self
             .inner
             .endpoint
@@ -529,7 +534,7 @@ impl ProviderTransport {
             let attempt = self
                 .send_attempt(AttemptRequest {
                     plan: &plan,
-                    base_headers: &prepared.headers,
+                    base_headers: &base_headers,
                     body: &prepared.body,
                     url: url.clone(),
                     idempotency: idempotency.as_ref(),
@@ -541,14 +546,20 @@ impl ProviderTransport {
                 Ok(response) => response,
                 Err(failure) => {
                     let retryable = failure.is_retryable();
-                    if attempts >= maximum_attempts || !retryable {
+                    let replay_permitted = plan.replay_safety().permits_replay();
+                    if !retryable || !replay_permitted || attempts >= maximum_attempts {
                         if retryable {
+                            let authority = if !replay_permitted {
+                                RetryLimit::ReplaySafety
+                            } else {
+                                budget_limit
+                            };
                             self.observe_retry_declined(
                                 call_id,
                                 RetryReason::Transport,
                                 attempts,
                                 None,
-                                budget_limit,
+                                authority,
                             );
                         }
                         let error = failure.into_error();
@@ -649,6 +660,23 @@ impl ProviderTransport {
                     permits,
                 });
             };
+            let replay_permitted = plan.replay_safety().permits_replay()
+                || is_pre_execution_rejection(response.status(), reason);
+            if !replay_permitted {
+                self.observe_retry_declined(
+                    call_id,
+                    reason,
+                    attempts,
+                    server_retry_after,
+                    RetryLimit::ReplaySafety,
+                );
+                return Ok(PendingResponse {
+                    response,
+                    attempts,
+                    controls,
+                    permits,
+                });
+            }
             if attempts >= maximum_attempts {
                 self.observe_retry_declined(
                     call_id,
@@ -1820,6 +1848,53 @@ fn standard_retry_reason(status: StatusCode) -> Option<RetryReason> {
         status if status.as_u16() == 529 => Some(RetryReason::ServerUnavailable),
         _ => None,
     }
+}
+
+/// Return whether an HTTP rejection proves the server refused the request before
+/// executing any non-idempotent side effect.
+fn is_pre_execution_rejection(status: StatusCode, reason: RetryReason) -> bool {
+    match reason {
+        RetryReason::Unauthorized | RetryReason::RateLimited => true,
+        RetryReason::ServerUnavailable => {
+            matches!(
+                status,
+                StatusCode::TOO_EARLY | StatusCode::SERVICE_UNAVAILABLE
+            ) || status.as_u16() == 529
+        }
+        RetryReason::Transport => false,
+    }
+}
+
+fn merge_request_headers(
+    default_headers: &crate::RequestHeaders,
+    call_headers: &[(String, String)],
+    plan_headers: &HeaderMap,
+    limits: &TransportLimits,
+) -> Result<HeaderMap, RequestBuildError> {
+    let mut merged = default_headers.clone_inner();
+    for (raw_name, raw_value) in call_headers {
+        let name = HeaderName::from_bytes(raw_name.as_bytes())
+            .map_err(|_| RequestBuildError::InvalidHeaderValue)?;
+        if is_transport_controlled(&name) || is_common_credential_header(&name) {
+            return Err(RequestBuildError::ProtectedHeader);
+        }
+        let value =
+            HeaderValue::from_str(raw_value).map_err(|_| RequestBuildError::InvalidHeaderValue)?;
+        merged.insert(name, value);
+    }
+    for (name, value) in plan_headers {
+        merged.insert(name.clone(), value.clone());
+    }
+    if merged.len() > limits.max_header_count {
+        return Err(RequestBuildError::TooManyHeaders);
+    }
+    if merged
+        .values()
+        .any(|value| value.as_bytes().len() > limits.max_header_value_bytes)
+    {
+        return Err(RequestBuildError::HeaderValueTooLarge);
+    }
+    Ok(merged)
 }
 
 /// Parse a standard HTTP `Retry-After` header value (delta-seconds or IMF-fixdate / HTTP-date).

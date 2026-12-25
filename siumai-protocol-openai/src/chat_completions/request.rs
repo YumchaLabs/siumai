@@ -691,10 +691,7 @@ mod tests {
                 }),
             ],
         )])
-        .with_generation(GenerationConfig {
-            max_output_tokens: Some(100),
-            ..GenerationConfig::default()
-        });
+        .with_generation(GenerationConfig::default().with_max_output_tokens(100));
         let body = encode_request(
             &scope(),
             &ModelId::new("future:model").unwrap(),

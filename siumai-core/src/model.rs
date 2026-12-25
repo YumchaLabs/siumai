@@ -903,6 +903,10 @@ pub struct ImageRequest {
     count: NonZeroU32,
     size: Option<ImageSize>,
     format: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    aspect_ratio: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seed: Option<u64>,
 }
 
 impl ImageRequest {
@@ -916,6 +920,8 @@ impl ImageRequest {
             count: NonZeroU32::MIN,
             size: None,
             format: None,
+            aspect_ratio: None,
+            seed: None,
         })
     }
 
@@ -939,6 +945,19 @@ impl ImageRequest {
         Ok(self)
     }
 
+    pub fn with_aspect_ratio(mut self, aspect_ratio: impl Into<String>) -> Result<Self, Error> {
+        self.aspect_ratio = Some(non_empty_option(
+            aspect_ratio,
+            "image aspect ratio must not be empty",
+        )?);
+        Ok(self)
+    }
+
+    pub const fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = Some(seed);
+        self
+    }
+
     pub fn prompt(&self) -> &str {
         &self.prompt
     }
@@ -954,6 +973,14 @@ impl ImageRequest {
     pub fn format(&self) -> Option<&str> {
         self.format.as_deref()
     }
+
+    pub fn aspect_ratio(&self) -> Option<&str> {
+        self.aspect_ratio.as_deref()
+    }
+
+    pub const fn seed(&self) -> Option<u64> {
+        self.seed
+    }
 }
 
 #[derive(Deserialize)]
@@ -962,6 +989,10 @@ struct ImageRequestWire {
     count: u32,
     size: Option<ImageSize>,
     format: Option<String>,
+    #[serde(default)]
+    aspect_ratio: Option<String>,
+    #[serde(default)]
+    seed: Option<u64>,
 }
 
 impl<'de> Deserialize<'de> for ImageRequest {
@@ -979,6 +1010,12 @@ impl<'de> Deserialize<'de> for ImageRequest {
                 .with_format(format)
                 .map_err(serde::de::Error::custom)?;
         }
+        if let Some(aspect_ratio) = wire.aspect_ratio {
+            request = request
+                .with_aspect_ratio(aspect_ratio)
+                .map_err(serde::de::Error::custom)?;
+        }
+        request.seed = wire.seed;
         Ok(request)
     }
 }
@@ -1090,6 +1127,8 @@ pub struct SpeechRequest {
     format: Option<String>,
     language: Option<String>,
     speed: Option<f32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    instructions: Option<String>,
 }
 
 impl SpeechRequest {
@@ -1104,6 +1143,7 @@ impl SpeechRequest {
             format: None,
             language: None,
             speed: None,
+            instructions: None,
         })
     }
 
@@ -1135,6 +1175,14 @@ impl SpeechRequest {
         Ok(self)
     }
 
+    pub fn with_instructions(mut self, instructions: impl Into<String>) -> Result<Self, Error> {
+        self.instructions = Some(non_empty_option(
+            instructions,
+            "speech instructions must not be empty",
+        )?);
+        Ok(self)
+    }
+
     pub fn text(&self) -> &str {
         &self.text
     }
@@ -1154,6 +1202,10 @@ impl SpeechRequest {
     pub fn speed(&self) -> Option<f32> {
         self.speed
     }
+
+    pub fn instructions(&self) -> Option<&str> {
+        self.instructions.as_deref()
+    }
 }
 
 #[derive(Deserialize)]
@@ -1163,6 +1215,8 @@ struct SpeechRequestWire {
     format: Option<String>,
     language: Option<String>,
     speed: Option<f32>,
+    #[serde(default)]
+    instructions: Option<String>,
 }
 
 impl<'de> Deserialize<'de> for SpeechRequest {
@@ -1190,6 +1244,11 @@ impl<'de> Deserialize<'de> for SpeechRequest {
         if let Some(speed) = wire.speed {
             request = request
                 .with_speed(speed)
+                .map_err(serde::de::Error::custom)?;
+        }
+        if let Some(instructions) = wire.instructions {
+            request = request
+                .with_instructions(instructions)
                 .map_err(serde::de::Error::custom)?;
         }
         Ok(request)
@@ -1849,6 +1908,12 @@ pub struct VideoRequest {
     aspect_ratio: Option<String>,
     duration_seconds: Option<u32>,
     reference_image: Option<ImageEditInput>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    resolution: Option<String>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    seed: Option<u64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    fps: Option<u32>,
 }
 
 impl VideoRequest {
@@ -1862,6 +1927,9 @@ impl VideoRequest {
             aspect_ratio: None,
             duration_seconds: None,
             reference_image: None,
+            resolution: None,
+            seed: None,
+            fps: None,
         })
     }
 
@@ -1886,6 +1954,27 @@ impl VideoRequest {
         self
     }
 
+    pub fn with_resolution(mut self, resolution: impl Into<String>) -> Result<Self, Error> {
+        self.resolution = Some(non_empty_option(
+            resolution,
+            "video resolution must not be empty",
+        )?);
+        Ok(self)
+    }
+
+    pub const fn with_seed(mut self, seed: u64) -> Self {
+        self.seed = Some(seed);
+        self
+    }
+
+    pub fn with_fps(mut self, fps: u32) -> Result<Self, Error> {
+        if fps == 0 {
+            return Err(invalid_input("video fps must be greater than zero"));
+        }
+        self.fps = Some(fps);
+        Ok(self)
+    }
+
     pub fn prompt(&self) -> &str {
         &self.prompt
     }
@@ -1901,6 +1990,18 @@ impl VideoRequest {
     pub fn reference_image(&self) -> Option<&ImageEditInput> {
         self.reference_image.as_ref()
     }
+
+    pub fn resolution(&self) -> Option<&str> {
+        self.resolution.as_deref()
+    }
+
+    pub const fn seed(&self) -> Option<u64> {
+        self.seed
+    }
+
+    pub const fn fps(&self) -> Option<u32> {
+        self.fps
+    }
 }
 
 #[derive(Deserialize)]
@@ -1909,6 +2010,12 @@ struct VideoRequestWire {
     aspect_ratio: Option<String>,
     duration_seconds: Option<u32>,
     reference_image: Option<ImageEditInput>,
+    #[serde(default)]
+    resolution: Option<String>,
+    #[serde(default)]
+    seed: Option<u64>,
+    #[serde(default)]
+    fps: Option<u32>,
 }
 
 impl<'de> Deserialize<'de> for VideoRequest {
@@ -1930,6 +2037,15 @@ impl<'de> Deserialize<'de> for VideoRequest {
         }
         if let Some(reference_image) = wire.reference_image {
             request = request.with_reference_image(reference_image);
+        }
+        if let Some(resolution) = wire.resolution {
+            request = request
+                .with_resolution(resolution)
+                .map_err(serde::de::Error::custom)?;
+        }
+        request.seed = wire.seed;
+        if let Some(fps) = wire.fps {
+            request = request.with_fps(fps).map_err(serde::de::Error::custom)?;
         }
         Ok(request)
     }

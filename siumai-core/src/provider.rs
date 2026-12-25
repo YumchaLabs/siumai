@@ -7,6 +7,7 @@ use std::sync::atomic::{AtomicU64, Ordering};
 use serde::{Deserialize, Deserializer, Serialize};
 use thiserror::Error;
 
+use crate::audio_stream::{StreamingSpeechModel, StreamingTranscriptionModel};
 use crate::error::Error;
 use crate::model::{
     EmbeddingModel, ImageEditModel, ImageModel, LanguageModel, Model, ModelDescriptor, ModelFamily,
@@ -59,6 +60,13 @@ pub trait SpeechModelProvider: Provider {
     fn speech_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError>;
 }
 
+/// A configured provider that constructs lightweight streaming speech model handles.
+pub trait StreamingSpeechModelProvider: Provider {
+    type Model: StreamingSpeechModel;
+
+    fn streaming_speech_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError>;
+}
+
 /// A configured provider that constructs lightweight image editing model handles.
 pub trait ImageEditModelProvider: Provider {
     type Model: ImageEditModel;
@@ -71,6 +79,16 @@ pub trait TranscriptionModelProvider: Provider {
     type Model: TranscriptionModel;
 
     fn transcription_model(&self, model: ModelId) -> Result<Self::Model, ModelLookupError>;
+}
+
+/// A configured provider that constructs lightweight streaming transcription model handles.
+pub trait StreamingTranscriptionModelProvider: Provider {
+    type Model: StreamingTranscriptionModel;
+
+    fn streaming_transcription_model(
+        &self,
+        model: ModelId,
+    ) -> Result<Self::Model, ModelLookupError>;
 }
 
 /// A configured provider that constructs lightweight asynchronous video model handles.

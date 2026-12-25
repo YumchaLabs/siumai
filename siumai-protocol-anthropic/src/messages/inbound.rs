@@ -167,14 +167,13 @@ pub fn decode_messages_request(body: &[u8]) -> Result<DecodedMessagesRequest, Er
         prompt.append(role, turn.content)?;
     }
 
-    let mut request = LanguageRequest::new(prompt.messages).with_generation(GenerationConfig {
-        max_output_tokens: Some(wire.max_tokens),
-        temperature: wire.temperature,
-        top_p: wire.top_p,
-        stop_sequences: wire.stop_sequences,
-        reasoning: reasoning_effort(thinking, output.effort),
-        ..GenerationConfig::default()
-    });
+    let mut generation = GenerationConfig::default();
+    generation.max_output_tokens = Some(wire.max_tokens);
+    generation.temperature = wire.temperature;
+    generation.top_p = wire.top_p;
+    generation.stop_sequences = wire.stop_sequences;
+    generation.reasoning = reasoning_effort(thinking, output.effort);
+    let mut request = LanguageRequest::new(prompt.messages).with_generation(generation);
     request.tools = wire
         .tools
         .0

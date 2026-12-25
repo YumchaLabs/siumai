@@ -986,7 +986,8 @@ impl PartialObservation {
         let current_bytes = match &self.parts[index] {
             PartialLanguageOutputPart::Text { text }
             | PartialLanguageOutputPart::Reasoning { text } => text.len(),
-            PartialLanguageOutputPart::Refusal { .. } => return,
+            PartialLanguageOutputPart::Refusal { .. }
+            | PartialLanguageOutputPart::TruncatedToolCall { .. } => return,
         };
         let item_bytes = id
             .len()
@@ -1005,7 +1006,8 @@ impl PartialObservation {
         match &mut self.parts[index] {
             PartialLanguageOutputPart::Text { text }
             | PartialLanguageOutputPart::Reasoning { text } => text.push_str(delta),
-            PartialLanguageOutputPart::Refusal { .. } => {}
+            PartialLanguageOutputPart::Refusal { .. }
+            | PartialLanguageOutputPart::TruncatedToolCall { .. } => {}
         }
     }
 

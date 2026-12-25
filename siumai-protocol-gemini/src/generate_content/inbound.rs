@@ -804,14 +804,14 @@ impl GenerationWire {
                 "Gemini generation controls exceed their wire range",
             ));
         }
-        Ok(GenerationConfig {
-            max_output_tokens: self.max_output_tokens,
-            temperature: self.temperature,
-            top_p: self.top_p,
-            seed: self.seed,
-            stop_sequences: std::mem::take(&mut self.stop_sequences),
-            reasoning: thinking.and_then(portable_reasoning),
-        })
+        let mut generation = GenerationConfig::default();
+        generation.max_output_tokens = self.max_output_tokens;
+        generation.temperature = self.temperature;
+        generation.top_p = self.top_p;
+        generation.seed = self.seed;
+        generation.stop_sequences = std::mem::take(&mut self.stop_sequences);
+        generation.reasoning = thinking.and_then(portable_reasoning);
+        Ok(generation)
     }
 
     fn structured_output(self) -> Option<StructuredOutputSpec> {

@@ -103,9 +103,22 @@ impl Default for PartialLanguageOutputBudget {
 #[derive(Clone, PartialEq, Eq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum PartialLanguageOutputPart {
-    Text { text: String },
-    Reasoning { text: String },
-    Refusal { reason: Option<String> },
+    Text {
+        text: String,
+    },
+    Reasoning {
+        text: String,
+    },
+    Refusal {
+        reason: Option<String>,
+    },
+    /// Non-executable observation of a tool call truncated mid-stream (e.g. by `max_tokens`).
+    TruncatedToolCall {
+        #[serde(default, skip_serializing_if = "Option::is_none")]
+        call_id: Option<String>,
+        name: String,
+        raw_arguments: String,
+    },
 }
 
 impl fmt::Debug for PartialLanguageOutputPart {
@@ -123,6 +136,16 @@ impl fmt::Debug for PartialLanguageOutputPart {
                 .debug_struct("Refusal")
                 .field("has_reason", &reason.is_some())
                 .field("reason_utf8_bytes", &reason.as_ref().map(String::len))
+                .finish_non_exhaustive(),
+            Self::TruncatedToolCall {
+                call_id,
+                name,
+                raw_arguments,
+            } => formatter
+                .debug_struct("TruncatedToolCall")
+                .field("has_call_id", &call_id.is_some())
+                .field("name", name)
+                .field("raw_arguments_utf8_bytes", &raw_arguments.len())
                 .finish_non_exhaustive(),
         }
     }
@@ -200,7 +223,8 @@ impl PartialLanguageOutput {
         self.content.iter().filter_map(|part| match part {
             PartialLanguageOutputPart::Text { text } => Some(text.as_str()),
             PartialLanguageOutputPart::Reasoning { .. }
-            | PartialLanguageOutputPart::Refusal { .. } => None,
+            | PartialLanguageOutputPart::Refusal { .. }
+            | PartialLanguageOutputPart::TruncatedToolCall { .. } => None,
         })
     }
 

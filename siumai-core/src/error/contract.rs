@@ -677,7 +677,39 @@ impl Error {
 
 impl fmt::Display for Error {
     fn fmt(&self, formatter: &mut fmt::Formatter<'_>) -> fmt::Result {
-        write!(formatter, "{:?}: {}", self.kind, self.message)
+        write!(formatter, "{:?}: {}", self.kind, self.message)?;
+        let mut first = true;
+        let mut write_field = |formatter: &mut fmt::Formatter<'_>,
+                               key: &str,
+                               value: &dyn fmt::Display|
+         -> fmt::Result {
+            if first {
+                formatter.write_str(" (")?;
+                first = false;
+            } else {
+                formatter.write_str(", ")?;
+            }
+            write!(formatter, "{key}={value}")
+        };
+        if let Some(provider) = &self.context.provider {
+            write_field(formatter, "provider", provider)?;
+        }
+        if let Some(model) = &self.context.model {
+            write_field(formatter, "model", model)?;
+        }
+        if let Some(status) = self.status() {
+            write_field(formatter, "status", &status)?;
+        }
+        if let Some(code) = self.provider_code() {
+            write_field(formatter, "code", &code)?;
+        }
+        if let Some(retry_after) = self.retry_after() {
+            write_field(formatter, "retry_after_ms", &retry_after.as_millis())?;
+        }
+        if !first {
+            formatter.write_str(")")?;
+        }
+        Ok(())
     }
 }
 

@@ -95,6 +95,21 @@ impl LanguageRequest {
         self
     }
 
+    pub fn with_top_k(mut self, top_k: u32) -> Self {
+        self.generation.top_k = Some(top_k);
+        self
+    }
+
+    pub fn with_presence_penalty(mut self, presence_penalty: f64) -> Self {
+        self.generation.presence_penalty = Some(presence_penalty);
+        self
+    }
+
+    pub fn with_frequency_penalty(mut self, frequency_penalty: f64) -> Self {
+        self.generation.frequency_penalty = Some(frequency_penalty);
+        self
+    }
+
     pub fn with_seed(mut self, seed: u64) -> Self {
         self.generation.seed = Some(seed);
         self
@@ -310,10 +325,17 @@ impl ReasoningEffort {
 /// Providers reject controls they cannot encode without loss. Model-specific
 /// controls remain in typed provider options.
 #[derive(Debug, Clone, Default, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
 pub struct GenerationConfig {
     pub max_output_tokens: Option<u64>,
     pub temperature: Option<f64>,
     pub top_p: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub top_k: Option<u32>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub presence_penalty: Option<f64>,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub frequency_penalty: Option<f64>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     pub stop_sequences: Vec<String>,
     pub seed: Option<u64>,
@@ -328,6 +350,12 @@ pub enum GenerationConfigError {
     InvalidTemperature,
     #[error("top_p must be finite and between 0 and 1 inclusive")]
     InvalidTopP,
+    #[error("top_k must be greater than zero")]
+    InvalidTopK,
+    #[error("presence_penalty must be finite and between -2 and 2 inclusive")]
+    InvalidPresencePenalty,
+    #[error("frequency_penalty must be finite and between -2 and 2 inclusive")]
+    InvalidFrequencyPenalty,
     #[error("stop sequence {index} must not be empty")]
     EmptyStopSequence { index: usize },
 }
@@ -345,6 +373,21 @@ impl GenerationConfig {
 
     pub fn with_top_p(mut self, top_p: f64) -> Self {
         self.top_p = Some(top_p);
+        self
+    }
+
+    pub fn with_top_k(mut self, top_k: u32) -> Self {
+        self.top_k = Some(top_k);
+        self
+    }
+
+    pub fn with_presence_penalty(mut self, presence_penalty: f64) -> Self {
+        self.presence_penalty = Some(presence_penalty);
+        self
+    }
+
+    pub fn with_frequency_penalty(mut self, frequency_penalty: f64) -> Self {
+        self.frequency_penalty = Some(frequency_penalty);
         self
     }
 
@@ -379,6 +422,21 @@ impl GenerationConfig {
             .is_some_and(|value| !value.is_finite() || !(0.0..=1.0).contains(&value))
         {
             return Err(GenerationConfigError::InvalidTopP);
+        }
+        if self.top_k == Some(0) {
+            return Err(GenerationConfigError::InvalidTopK);
+        }
+        if self
+            .presence_penalty
+            .is_some_and(|value| !value.is_finite() || !(-2.0..=2.0).contains(&value))
+        {
+            return Err(GenerationConfigError::InvalidPresencePenalty);
+        }
+        if self
+            .frequency_penalty
+            .is_some_and(|value| !value.is_finite() || !(-2.0..=2.0).contains(&value))
+        {
+            return Err(GenerationConfigError::InvalidFrequencyPenalty);
         }
         if let Some(index) = self
             .stop_sequences

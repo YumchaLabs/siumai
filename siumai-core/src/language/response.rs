@@ -1,5 +1,5 @@
 use super::message::{
-    AssistantHistoryOmission, AssistantHistoryOmissionKind, AssistantHistoryProjection,
+    AssistantHistoryOmission, AssistantHistoryOmissionKind, AssistantHistoryProjection, Citation,
     ContentPart, Message, MessagePart, MessageRole,
 };
 use super::opaque::{OpaqueProviderBudget, OpaqueProviderItemError};
@@ -9,6 +9,7 @@ use super::output::{
 use crate::error::PublicDiagnosticText;
 use crate::model::ModelDescriptor;
 use crate::provider::{ModelId, RouteId};
+use crate::tool::ToolCall;
 use crate::usage::Usage;
 use serde::{Deserialize, Deserializer, Serialize};
 use serde_json::Value;
@@ -278,6 +279,35 @@ impl LanguageResponse {
     /// projection does not replace [`Self::project_assistant_history`].
     pub fn output_text(&self) -> Option<String> {
         concatenate_text_parts(self.text_parts())
+    }
+
+    /// Borrow canonical reasoning text parts in their original response order.
+    pub fn reasoning_parts(&self) -> impl Iterator<Item = &str> + '_ {
+        self.content.iter().filter_map(|part| match part {
+            ContentPart::Reasoning { text } => Some(text.as_str()),
+            _ => None,
+        })
+    }
+
+    /// Concatenate canonical reasoning parts without separators or normalization.
+    pub fn reasoning_text(&self) -> Option<String> {
+        concatenate_text_parts(self.reasoning_parts())
+    }
+
+    /// Borrow citations emitted in this response in their original order.
+    pub fn citations(&self) -> impl Iterator<Item = &Citation> + '_ {
+        self.content.iter().filter_map(|part| match part {
+            ContentPart::Citation(citation) => Some(citation),
+            _ => None,
+        })
+    }
+
+    /// Borrow executable tool calls emitted in this response in their original order.
+    pub fn tool_calls(&self) -> impl Iterator<Item = &ToolCall> + '_ {
+        self.content.iter().filter_map(|part| match part {
+            ContentPart::ToolCall(call) => Some(call),
+            _ => None,
+        })
     }
 
     pub fn usage(&self) -> &Usage {

@@ -78,7 +78,7 @@ impl RetryIntent {
     }
 }
 
-/// Invalid request-scoped timing or retry intent.
+/// Invalid request-scoped timing, header, or retry intent.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Error)]
 #[non_exhaustive]
 pub enum CallOptionsError {
@@ -88,6 +88,14 @@ pub enum CallOptionsError {
     TimeoutTooLarge,
     #[error("caller attempt cap must allow at least one total attempt")]
     ZeroAttempts,
+    #[error("custom call header name is invalid")]
+    InvalidHeaderName,
+    #[error("custom call header value is invalid or exceeds byte limit")]
+    InvalidHeaderValue,
+    #[error("custom call header is protected and cannot be set per call")]
+    ProtectedHeader,
+    #[error("custom call headers exceed the {maximum}-header limit")]
+    TooManyHeaders { maximum: usize },
 }
 
 impl From<CallOptionsError> for Error {
@@ -586,7 +594,7 @@ impl ProviderOptionPatch {
     }
 }
 
-/// Controls shared by all six stable model families.
+/// Controls shared by all stable model families.
 #[derive(Clone, Default)]
 pub struct CallOptions {
     deadline: Option<Instant>,
@@ -598,6 +606,7 @@ pub struct CallOptions {
     pub(crate) simulated_stream: bool,
     pub(crate) strip_mismatched_fallback_options: bool,
     exact_provider_options: Vec<ExactProviderOptionEntry>,
+    custom_headers: Vec<(String, String)>,
 }
 
 impl fmt::Debug for CallOptions {
@@ -626,6 +635,7 @@ impl fmt::Debug for CallOptions {
                     .map(|entry| entry.options.retained_bytes())
                     .sum::<usize>(),
             )
+            .field("custom_header_count", &self.custom_headers.len())
             .finish()
     }
 }
@@ -1005,6 +1015,40 @@ impl CallOptions {
         self
     }
 
+    /// Attach one validated non-credential HTTP header to this call (e.g. gateway routing
+    /// or tenant attribution headers).
+    ///
+    /// Transport-controlled and common credential headers are rejected immediately. Provider
+    /// transports also reject collisions with provider-owned credential headers before dispatch.
+    pub fn with_header(
+        mut self,
+        name: impl AsRef<str>,
+        value: impl AsRef<str>,
+    ) -> Result<Self, CallOptionsError> {
+        let normalized = validate_call_header_name(name.as_ref())?;
+        let value = validate_call_header_value(value.as_ref())?;
+        if let Some((_, existing)) = self
+            .custom_headers
+            .iter_mut()
+            .find(|(existing_name, _)| existing_name == &normalized)
+        {
+            *existing = value;
+            return Ok(self);
+        }
+        if self.custom_headers.len() >= MAX_CALL_HEADERS {
+            return Err(CallOptionsError::TooManyHeaders {
+                maximum: MAX_CALL_HEADERS,
+            });
+        }
+        self.custom_headers.push((normalized, value));
+        Ok(self)
+    }
+
+    /// Borrow validated per-call custom headers `(lowercase_name, value)`.
+    pub fn headers(&self) -> &[(String, String)] {
+        &self.custom_headers
+    }
+
     /// Preserve the Registry route selected by an outer model wrapper while
     /// the configured provider consumes options through its route-less inner
     /// model handle.
@@ -1053,6 +1097,77 @@ const MAX_PROVIDER_OPTION_FIELDS: usize = 1024;
 pub const MAX_PROVIDER_OPTION_ENTRIES: usize = 64;
 pub const MAX_PROVIDER_OPTION_TARGETS: usize = 32;
 pub const MAX_PROVIDER_OPTION_TOTAL_BYTES: usize = 512 * 1024;
+pub const MAX_CALL_HEADERS: usize = 32;
+const MAX_CALL_HEADER_NAME_BYTES: usize = 128;
+const MAX_CALL_HEADER_VALUE_BYTES: usize = 4 * 1024;
+
+fn validate_call_header_name(raw: &str) -> Result<String, CallOptionsError> {
+    if raw.is_empty() || raw.len() > MAX_CALL_HEADER_NAME_BYTES || !raw.bytes().all(is_http_tchar) {
+        return Err(CallOptionsError::InvalidHeaderName);
+    }
+    let normalized = raw.to_ascii_lowercase();
+    if is_protected_call_header(&normalized) {
+        return Err(CallOptionsError::ProtectedHeader);
+    }
+    Ok(normalized)
+}
+
+fn validate_call_header_value(raw: &str) -> Result<String, CallOptionsError> {
+    if raw.len() > MAX_CALL_HEADER_VALUE_BYTES
+        || !raw
+            .bytes()
+            .all(|byte| byte == b'\t' || (0x20..=0x7E).contains(&byte))
+    {
+        return Err(CallOptionsError::InvalidHeaderValue);
+    }
+    Ok(raw.to_owned())
+}
+
+fn is_http_tchar(byte: u8) -> bool {
+    byte.is_ascii_alphanumeric()
+        || matches!(
+            byte,
+            b'!' | b'#'
+                | b'$'
+                | b'%'
+                | b'&'
+                | b'\''
+                | b'*'
+                | b'+'
+                | b'-'
+                | b'.'
+                | b'^'
+                | b'_'
+                | b'`'
+                | b'|'
+                | b'~'
+        )
+}
+
+fn is_protected_call_header(normalized: &str) -> bool {
+    matches!(
+        normalized,
+        "connection"
+            | "content-length"
+            | "host"
+            | "proxy-authorization"
+            | "te"
+            | "trailer"
+            | "transfer-encoding"
+            | "upgrade"
+            | "sec-websocket-accept"
+            | "sec-websocket-extensions"
+            | "sec-websocket-key"
+            | "sec-websocket-version"
+            | "api-key"
+            | "authorization"
+            | "cookie"
+            | "proxy-authenticate"
+            | "set-cookie"
+            | "www-authenticate"
+            | "x-api-key"
+    )
+}
 
 pub(crate) fn validate_option_shape(
     object: &Map<String, Value>,

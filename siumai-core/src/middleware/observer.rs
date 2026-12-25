@@ -122,14 +122,27 @@ impl LanguageModelMiddleware for TelemetryMiddleware {
 /// Stream latency to first token is measured at the first non-empty text,
 /// reasoning, or tool-input delta observed by this layer.
 /// `gen_ai.response.finish_reasons` is formatted as a single-element array
-/// when a model response supplies a termination outcome. The response model
-/// is recorded only when it matches the requested model.
+/// when a model response supplies a termination outcome. By default, the
+/// response model is recorded only when it matches the requested model; call
+/// [`Self::with_upstream_response_model`] to opt into recording resolved
+/// upstream snapshot identifiers.
 #[derive(Debug, Clone, Copy, Default)]
-pub struct TracingMiddleware;
+pub struct TracingMiddleware {
+    record_upstream_response_model: bool,
+}
 
 impl TracingMiddleware {
     pub const fn new() -> Self {
-        Self
+        Self {
+            record_upstream_response_model: false,
+        }
+    }
+
+    /// Record upstream-reported `gen_ai.response.model` values even when they
+    /// differ from the requested model (for example alias-to-snapshot resolution).
+    pub const fn with_upstream_response_model(mut self, enabled: bool) -> Self {
+        self.record_upstream_response_model = enabled;
+        self
     }
 }
 
@@ -141,7 +154,11 @@ impl LanguageModelMiddleware for TracingMiddleware {
         options: CallOptions,
         next: NextGenerate<'a>,
     ) -> Result<LanguageResponse, Error> {
-        let (span, mut observer) = trace_call(next.descriptor().clone(), false);
+        let (span, mut observer) = trace_call(
+            next.descriptor().clone(),
+            false,
+            self.record_upstream_response_model,
+        );
         let result = next.run(request, options).instrument(span).await;
         observer.observe_generate(&result);
         result
@@ -153,7 +170,11 @@ impl LanguageModelMiddleware for TracingMiddleware {
         options: CallOptions,
         next: NextStream<'a>,
     ) -> Result<LanguageStream, Error> {
-        let (span, observer) = trace_call(next.descriptor().clone(), true);
+        let (span, observer) = trace_call(
+            next.descriptor().clone(),
+            true,
+            self.record_upstream_response_model,
+        );
         observer.observe_stream(next.run(request, options).instrument(span).await)
     }
 }
@@ -161,6 +182,7 @@ impl LanguageModelMiddleware for TracingMiddleware {
 fn trace_call(
     descriptor: ModelDescriptor,
     is_stream: bool,
+    record_upstream_response_model: bool,
 ) -> (
     Span,
     CallObserver<impl FnOnce(CallOutcome<'_>) + Send + 'static>,
@@ -176,6 +198,8 @@ fn trace_call(
         gen_ai.usage.input_tokens = field::Empty,
         gen_ai.usage.output_tokens = field::Empty,
         gen_ai.usage.reasoning.output_tokens = field::Empty,
+        gen_ai.usage.cache_read.input_tokens = field::Empty,
+        gen_ai.usage.cache_creation.input_tokens = field::Empty,
         siumai.api_mode = descriptor.api_mode().unwrap_or("default"),
         siumai.is_stream = is_stream,
         siumai.elapsed_ms = field::Empty,
@@ -184,7 +208,13 @@ fn trace_call(
     );
     let report_span = span.clone();
     let observer = CallObserver::new(move |outcome: CallOutcome<'_>| {
-        trace_outcome(&report_span, &descriptor, is_stream, outcome);
+        trace_outcome(
+            &report_span,
+            &descriptor,
+            is_stream,
+            record_upstream_response_model,
+            outcome,
+        );
     });
     (span, observer)
 }
@@ -193,11 +223,12 @@ fn trace_outcome(
     span: &Span,
     descriptor: &ModelDescriptor,
     is_stream: bool,
+    record_upstream_response_model: bool,
     outcome: CallOutcome<'_>,
 ) {
     let response_model = outcome
         .response_model
-        .filter(|&model| model == descriptor.model())
+        .filter(|&model| record_upstream_response_model || model == descriptor.model())
         .map(ModelId::as_str);
     let finish = outcome
         .termination
@@ -205,6 +236,8 @@ fn trace_outcome(
     let input_tokens = outcome.tokens(Usage::input_tokens_opt);
     let output_tokens = outcome.tokens(Usage::output_tokens_opt);
     let reasoning_tokens = outcome.tokens(Usage::reasoning_tokens_opt);
+    let cache_read_tokens = outcome.tokens(Usage::cache_read_tokens_opt);
+    let cache_creation_tokens = outcome.tokens(Usage::cache_write_tokens_opt);
     let elapsed_ms = outcome.elapsed.as_secs_f64() * 1_000.0;
     let ttft_ms = outcome
         .time_to_first_token
@@ -215,6 +248,11 @@ fn trace_outcome(
     span.record("gen_ai.usage.input_tokens", input_tokens);
     span.record("gen_ai.usage.output_tokens", output_tokens);
     span.record("gen_ai.usage.reasoning.output_tokens", reasoning_tokens);
+    span.record("gen_ai.usage.cache_read.input_tokens", cache_read_tokens);
+    span.record(
+        "gen_ai.usage.cache_creation.input_tokens",
+        cache_creation_tokens,
+    );
     span.record("siumai.elapsed_ms", elapsed_ms);
     span.record("siumai.ttft_ms", ttft_ms);
     span.record("error.type", error_type.as_ref());
@@ -233,6 +271,8 @@ fn trace_outcome(
                 gen_ai.usage.input_tokens = input_tokens,
                 gen_ai.usage.output_tokens = output_tokens,
                 gen_ai.usage.reasoning.output_tokens = reasoning_tokens,
+                gen_ai.usage.cache_read.input_tokens = cache_read_tokens,
+                gen_ai.usage.cache_creation.input_tokens = cache_creation_tokens,
                 siumai.api_mode = descriptor.api_mode().unwrap_or("default"),
                 siumai.is_stream = is_stream,
                 siumai.elapsed_ms = elapsed_ms,

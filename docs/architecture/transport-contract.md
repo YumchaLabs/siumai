@@ -131,10 +131,13 @@ it byte-for-byte across that call's attempts, and never stores it in `RequestPla
 Network failures, one supported 401 credential refresh, 429 responses, and selected transient 5xx
 responses consume the same total-attempt budget. `CallOptions::with_max_attempts` supplies a caller
 ceiling for each logical provider HTTP call; `without_retry()` is the one-attempt convenience. The
-effective budget is the minimum of provider policy and caller cap only after replay proof is
-checked. `ReplaySafety::Never` therefore always permits one attempt, and a caller cap never creates
-an idempotency key or retryable status. Once a byte stream is returned, the transport never replays
-or reconnects it. Protocol-specific resume is a separate experimental operation.
+effective budget is the minimum of provider policy and caller cap. `ReplaySafety::Never` forbids
+replaying ambiguous post-submission failures (transport failures, 408, 500, 502, 504), declining
+them with `RetryLimit::ReplaySafety`, while permitting bounded retries of explicit pre-execution
+rejections (`401` with credential refresh, `425`, `429`, `503`, `529`) within the attempt budget.
+A caller cap never creates an idempotency key or expands replay safety on ambiguous failures. Once
+a byte stream is returned, the transport never replays or reconnects it. Protocol-specific resume
+is a separate experimental operation.
 
 `RetryPolicy::max_server_delay` is independent of local exponential `max_backoff`. Standard
 `Retry-After` advice above that ceiling, or advice that would reach or exceed the remaining call

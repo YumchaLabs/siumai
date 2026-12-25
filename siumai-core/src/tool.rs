@@ -9,10 +9,17 @@ use thiserror::Error;
 use crate::annotations::{
     ProviderAnnotationError, ToolAnnotationTarget, ToolAnnotations, TypedProviderAnnotation,
 };
+use crate::language::MediaPart;
 use crate::provider::ProviderId;
 
 /// Default maximum encoded size of one semantic tool input.
 pub const DEFAULT_TOOL_INPUT_BYTE_LIMIT: usize = 1024 * 1024;
+/// Maximum number of model-visible input examples attached to one [`ToolSpec`].
+pub const MAX_TOOL_INPUT_EXAMPLES: usize = 64;
+/// Maximum aggregate JSON bytes across all input examples on one [`ToolSpec`].
+pub const MAX_TOOL_INPUT_EXAMPLES_BYTES: usize = 256 * 1024;
+/// Maximum number of allowed callers attached to one [`ToolSpec`].
+pub const MAX_TOOL_ALLOWED_CALLERS: usize = 32;
 
 const MAX_TOOL_CALL_ID_BYTES: usize = 512;
 
@@ -27,6 +34,12 @@ pub struct ToolSpec {
     name: String,
     description: Option<String>,
     input_schema: Value,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    strict: Option<bool>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    input_examples: Vec<Value>,
+    #[serde(default, skip_serializing_if = "Vec::is_empty")]
+    allowed_callers: Vec<String>,
     #[serde(
         default,
         rename = "providerAnnotations",
@@ -37,11 +50,29 @@ pub struct ToolSpec {
 
 /// Owned components returned when decomposing a [`ToolSpec`].
 #[derive(Debug, Clone, PartialEq)]
+#[non_exhaustive]
 pub struct ToolSpecParts {
     pub name: String,
     pub description: Option<String>,
     pub input_schema: Value,
+    pub strict: Option<bool>,
+    pub input_examples: Vec<Value>,
+    pub allowed_callers: Vec<String>,
     pub provider_annotations: ToolAnnotations,
+}
+
+impl ToolSpecParts {
+    pub fn new(name: impl Into<String>, description: Option<String>, input_schema: Value) -> Self {
+        Self {
+            name: name.into(),
+            description,
+            input_schema,
+            strict: None,
+            input_examples: Vec::new(),
+            allowed_callers: Vec::new(),
+            provider_annotations: ToolAnnotations::default(),
+        }
+    }
 }
 
 impl ToolSpec {
@@ -50,12 +81,7 @@ impl ToolSpec {
         description: Option<String>,
         input_schema: Value,
     ) -> Result<Self, InvalidToolSpec> {
-        Self::from_parts(ToolSpecParts {
-            name: name.into(),
-            description,
-            input_schema,
-            provider_annotations: ToolAnnotations::default(),
-        })
+        Self::from_parts(ToolSpecParts::new(name, description, input_schema))
     }
 
     /// Rebuild a tool definition while preserving previously validated annotations.
@@ -64,6 +90,9 @@ impl ToolSpec {
             name,
             description,
             input_schema,
+            strict,
+            input_examples,
+            allowed_callers,
             provider_annotations,
         } = parts;
         if !is_valid_tool_name(&name) {
@@ -76,10 +105,15 @@ impl ToolSpec {
                 "input_schema must be a JSON Schema object or boolean".to_string(),
             ));
         }
+        validate_input_examples(&input_examples)?;
+        validate_allowed_callers(&allowed_callers)?;
         Ok(Self {
             name,
             description,
             input_schema,
+            strict,
+            input_examples,
+            allowed_callers,
             provider_annotations,
         })
     }
@@ -96,8 +130,42 @@ impl ToolSpec {
         &self.input_schema
     }
 
+    pub const fn strict(&self) -> Option<bool> {
+        self.strict
+    }
+
+    pub fn input_examples(&self) -> &[Value] {
+        &self.input_examples
+    }
+
+    pub fn allowed_callers(&self) -> &[String] {
+        &self.allowed_callers
+    }
+
     pub fn annotations(&self) -> &ToolAnnotations {
         &self.provider_annotations
+    }
+
+    pub const fn with_strict(mut self, strict: bool) -> Self {
+        self.strict = Some(strict);
+        self
+    }
+
+    pub fn with_input_examples(mut self, examples: Vec<Value>) -> Result<Self, InvalidToolSpec> {
+        validate_input_examples(&examples)?;
+        self.input_examples = examples;
+        Ok(self)
+    }
+
+    pub fn with_allowed_callers<I, S>(mut self, callers: I) -> Result<Self, InvalidToolSpec>
+    where
+        I: IntoIterator<Item = S>,
+        S: Into<String>,
+    {
+        let callers = callers.into_iter().map(Into::into).collect::<Vec<_>>();
+        validate_allowed_callers(&callers)?;
+        self.allowed_callers = callers;
+        Ok(self)
     }
 
     pub fn with_provider_annotation<T>(
@@ -116,9 +184,59 @@ impl ToolSpec {
             name: self.name,
             description: self.description,
             input_schema: self.input_schema,
+            strict: self.strict,
+            input_examples: self.input_examples,
+            allowed_callers: self.allowed_callers,
             provider_annotations: self.provider_annotations,
         }
     }
+}
+
+fn validate_input_examples(examples: &[Value]) -> Result<(), InvalidToolSpec> {
+    if examples.len() > MAX_TOOL_INPUT_EXAMPLES {
+        return Err(InvalidToolSpec(format!(
+            "input_examples must contain at most {MAX_TOOL_INPUT_EXAMPLES} entries"
+        )));
+    }
+    let mut total_bytes = 0usize;
+    for example in examples {
+        if !example.is_object() {
+            return Err(InvalidToolSpec(
+                "each tool input example must be a JSON object".to_string(),
+            ));
+        }
+        let encoded = serde_json::to_vec(example)
+            .map_err(|_| InvalidToolSpec("tool input example could not be encoded".to_string()))?;
+        total_bytes = total_bytes.saturating_add(encoded.len());
+        if total_bytes > MAX_TOOL_INPUT_EXAMPLES_BYTES {
+            return Err(InvalidToolSpec(format!(
+                "input_examples must not exceed {MAX_TOOL_INPUT_EXAMPLES_BYTES} encoded bytes"
+            )));
+        }
+    }
+    Ok(())
+}
+
+fn validate_allowed_callers(callers: &[String]) -> Result<(), InvalidToolSpec> {
+    if callers.len() > MAX_TOOL_ALLOWED_CALLERS {
+        return Err(InvalidToolSpec(format!(
+            "allowed_callers must contain at most {MAX_TOOL_ALLOWED_CALLERS} entries"
+        )));
+    }
+    for caller in callers {
+        if caller.is_empty()
+            || caller.len() > 128
+            || !caller
+                .bytes()
+                .all(|b| b.is_ascii_alphanumeric() || matches!(b, b'-' | b'_' | b'.'))
+        {
+            return Err(InvalidToolSpec(
+                "each allowed caller must be 1..=128 ASCII letters, digits, '-', '_', or '.'"
+                    .to_string(),
+            ));
+        }
+    }
+    Ok(())
 }
 
 #[derive(Deserialize)]
@@ -126,6 +244,12 @@ struct ToolSpecWire {
     name: String,
     description: Option<String>,
     input_schema: Value,
+    #[serde(default)]
+    strict: Option<bool>,
+    #[serde(default)]
+    input_examples: Vec<Value>,
+    #[serde(default)]
+    allowed_callers: Vec<String>,
     #[serde(default, rename = "providerAnnotations")]
     provider_annotations: ToolAnnotations,
 }
@@ -140,6 +264,9 @@ impl<'de> Deserialize<'de> for ToolSpec {
             name: wire.name,
             description: wire.description,
             input_schema: wire.input_schema,
+            strict: wire.strict,
+            input_examples: wire.input_examples,
+            allowed_callers: wire.allowed_callers,
             provider_annotations: wire.provider_annotations,
         })
         .map_err(serde::de::Error::custom)
@@ -394,12 +521,39 @@ fn is_valid_tool_name(value: &str) -> bool {
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'-' | b'_'))
 }
 
+/// One content item carried inside a multimodal [`ToolOutcome::Parts`].
+#[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
+#[non_exhaustive]
+pub enum ToolResultPart {
+    Text { text: String },
+    Media(MediaPart),
+    Json { value: Value },
+}
+
+impl ToolResultPart {
+    pub fn text(text: impl Into<String>) -> Self {
+        Self::Text { text: text.into() }
+    }
+
+    pub fn media(media: MediaPart) -> Self {
+        Self::Media(media)
+    }
+
+    pub fn json(value: Value) -> Self {
+        Self::Json { value }
+    }
+}
+
 /// A successful or unsuccessful outcome returned to a model.
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]
 #[non_exhaustive]
 pub enum ToolOutcome {
     Success {
         value: Value,
+    },
+    /// Multimodal successful tool outcome containing text, media, or structured JSON parts.
+    Parts {
+        parts: Vec<ToolResultPart>,
     },
     Denied {
         reason: String,
@@ -418,6 +572,16 @@ pub enum ToolOutcome {
     Cancelled {
         reason: String,
     },
+}
+
+impl ToolOutcome {
+    pub fn success(value: Value) -> Self {
+        Self::Success { value }
+    }
+
+    pub fn parts(parts: Vec<ToolResultPart>) -> Self {
+        Self::Parts { parts }
+    }
 }
 
 /// A tool result retains its call identity and typed outcome.
