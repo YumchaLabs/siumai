@@ -140,7 +140,7 @@ If you use `async-openai` for OpenAI endpoints, Siumai offers both:
 | Cohere v2 Chat | Use `cohere` for buffered or streaming language calls with tools. `CohereChatOptions` exposes typed thinking, JSON output, and strict tool controls. [Cohere guide](../providers/cohere.md#v2-chat) |
 | Azure OpenAI | Use the deployment name with the Language, Embedding, Image, Speech, or Transcription selector. Resource v1 accepts an explicit Responses handle. [Azure OpenAI guide](../providers/openai-compatible.md#azure-openai-deployments) |
 | Mistral | Use `mistral` for Chat Completions, `mistral::embedding` for text vectors, and `mistral::transcription` for final-result transcription. [Mistral guide](../providers/openai-compatible.md#mistral-chat-embeddings-and-transcription) |
-| OpenRouter or Perplexity | Bind `OpenRouterOptions` for provider routing, reasoning, or usage reporting. Perplexity defaults to `/v1/agent` (`PerplexityApiMode::Agent`) and supports `perplexity::embedding` (`/v1/embeddings`); select `PerplexityApiMode::Sonar` / `provider.sonar(model)` with `PerplexityOptions` when targeting the legacy Sonar search endpoint. [Preset options](../providers/openai-compatible.md#openrouter-and-perplexity-call-options) |
+| OpenRouter or Perplexity | Bind `OpenRouterOptions` for provider routing, reasoning, or usage reporting. Perplexity runs on `/v1/agent` (`PerplexityAgentOptions`) and supports `perplexity::embedding` (`/v1/embeddings`, `PerplexityEmbeddingOptions`). [Preset options](../providers/openai-compatible.md#openrouter-and-perplexity-call-options) |
 
 ## Opt-in live verification
 

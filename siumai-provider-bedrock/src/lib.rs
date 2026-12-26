@@ -1,4 +1,7 @@
-//! Native Amazon Bedrock Runtime APIs for Siumai.
+//! Native Amazon Bedrock Runtime and Agent Runtime APIs for Siumai.
+//!
+//! Exposes Language (`Converse` / `ConverseStream`), Embedding (`InvokeModel`),
+//! and Rerank (Agent Runtime `POST /rerank`) model handles.
 //!
 //! ```no_run
 //! use siumai_core::{CallOptions, LanguageModel, LanguageRequest, Message};
@@ -22,9 +25,6 @@ mod embedding;
 mod endpoint;
 mod eventstream;
 mod http;
-mod image;
-mod image_edit;
-mod image_mask;
 pub mod models;
 mod options;
 mod profile;
@@ -43,8 +43,6 @@ pub use embedding::{
     BedrockEmbeddingDialect, BedrockEmbeddingInputType, BedrockEmbeddingModel,
     BedrockEmbeddingOptions, BedrockEmbeddingTruncate, BedrockEmbeddingType,
 };
-pub use image::{BedrockImageModel, BedrockImageOptions, BedrockImageQuality, BedrockImageStyle};
-pub use image_edit::{BedrockImageEditModel, BedrockImageEditOptions, BedrockOutpaintingMode};
 pub use options::{
     BedrockConverseOptions, BedrockGuardrailConfig, BedrockGuardrailStreamProcessingMode,
     BedrockGuardrailTrace, BedrockModelFamily, BedrockPerformanceLatency, BedrockReasoningConfig,

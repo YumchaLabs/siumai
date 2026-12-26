@@ -9,15 +9,6 @@ crate::selectors::vendor_selectors! {
     /// STS credentials, configure a dynamic [`BedrockCredentialSource`]
     /// through [`Siumai::builder().aws_bedrock()`](crate::SiumaiBuilder::aws_bedrock).
     embedding: EmbeddingSelector,
-    /// Select an Amazon Bedrock image generation model using the shared Bedrock provider.
-    ///
-    /// On first resolution that initializes the shared provider, the environment slot captures a
-    /// static snapshot of `AWS_*` credentials. For long-lived services with rotating temporary
-    /// STS credentials, configure a dynamic [`BedrockCredentialSource`]
-    /// through [`Siumai::builder().aws_bedrock()`](crate::SiumaiBuilder::aws_bedrock).
-    image: ImageSelector,
-    /// Select an Amazon Bedrock image editing model using the shared Bedrock provider.
-    image_edit: ImageEditSelector,
     /// Select an Amazon Bedrock Agent Runtime reranker using the shared Bedrock provider.
     ///
     /// Set `AWS_REGION` or `AWS_DEFAULT_REGION` and supply AWS SigV4 keys. A Bedrock bearer
@@ -34,12 +25,10 @@ pub use siumai_provider_bedrock::{
     BedrockDocumentCitations, BedrockEmbeddingDialect, BedrockEmbeddingInputType,
     BedrockEmbeddingModel, BedrockEmbeddingOptions, BedrockEmbeddingTruncate, BedrockEmbeddingType,
     BedrockGuardrailConfig, BedrockGuardrailStreamProcessingMode, BedrockGuardrailTrace,
-    BedrockImageEditModel, BedrockImageEditOptions, BedrockImageModel, BedrockImageOptions,
-    BedrockImageQuality, BedrockImageStyle, BedrockLanguageModel, BedrockModelFamily,
-    BedrockOutpaintingMode, BedrockPerformanceLatency, BedrockProvider, BedrockProviderBuilder,
-    BedrockReasoningConfig, BedrockReasoningEffort, BedrockRerankModel, BedrockRerankOptions,
-    BedrockRerankPage, BedrockS3SourceAnnotation, BedrockServiceTier, BedrockSigV4Credentials,
-    BedrockThinkingDisplay, BedrockToolResultContent,
+    BedrockLanguageModel, BedrockModelFamily, BedrockPerformanceLatency, BedrockProvider,
+    BedrockProviderBuilder, BedrockReasoningConfig, BedrockReasoningEffort, BedrockRerankModel,
+    BedrockRerankOptions, BedrockRerankPage, BedrockS3SourceAnnotation, BedrockServiceTier,
+    BedrockSigV4Credentials, BedrockThinkingDisplay, BedrockToolResultContent,
 };
 
 /// Known Amazon Bedrock model identifier constants.
@@ -47,15 +36,14 @@ pub mod models {
     pub use siumai_provider_bedrock::models::*;
 }
 
-/// Typed Amazon Bedrock options for Converse, embeddings, images, and reranking.
+/// Typed Amazon Bedrock options for Converse, embeddings, and reranking.
 pub mod options {
     pub use siumai_provider_bedrock::{
         BedrockConverseOptions, BedrockEmbeddingDialect, BedrockEmbeddingInputType,
         BedrockEmbeddingOptions, BedrockEmbeddingTruncate, BedrockEmbeddingType,
         BedrockGuardrailConfig, BedrockGuardrailStreamProcessingMode, BedrockGuardrailTrace,
-        BedrockImageEditOptions, BedrockImageOptions, BedrockImageQuality, BedrockImageStyle,
-        BedrockOutpaintingMode, BedrockPerformanceLatency, BedrockReasoningConfig,
-        BedrockReasoningEffort, BedrockRerankOptions, BedrockServiceTier, BedrockThinkingDisplay,
+        BedrockPerformanceLatency, BedrockReasoningConfig, BedrockReasoningEffort,
+        BedrockRerankOptions, BedrockServiceTier, BedrockThinkingDisplay,
     };
 }
 

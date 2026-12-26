@@ -2018,12 +2018,9 @@ fn facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot() {
         .unwrap();
     let lang = hub.language(models::AMAZON_NOVA_LITE).unwrap();
     let emb = hub.embedding(models::AMAZON_TITAN_EMBED_TEXT_V2).unwrap();
-    // Retain the retired Nova Canvas ID to test image handle construction offline.
-    let img = hub.image(models::AMAZON_NOVA_CANVAS).unwrap();
     let rerank = hub.rerank(models::AMAZON_RERANK_1_0).unwrap();
     let _: &BedrockRerankModel = &rerank;
     assert_eq!(lang.provider_id(), emb.provider_id());
-    assert_eq!(lang.provider_id(), img.provider_id());
     assert_eq!(lang.provider_id(), rerank.provider_id());
     assert_eq!(
         rerank.descriptor().api_mode(),
@@ -2048,16 +2045,9 @@ fn facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot() {
     let env_emb = bedrock::embedding(models::AMAZON_TITAN_EMBED_TEXT_V2)
         .resolve()
         .unwrap();
-    let env_img = bedrock::image(models::AMAZON_NOVA_CANVAS)
-        .resolve()
-        .unwrap();
     assert_eq!(
         env_lang.descriptor().instance_id(),
         env_emb.descriptor().instance_id()
-    );
-    assert_eq!(
-        env_lang.descriptor().instance_id(),
-        env_img.descriptor().instance_id()
     );
     assert_lazy_selector!(bedrock::rerank, models::AMAZON_RERANK_1_0, env_lang, rerank);
 
@@ -2065,7 +2055,6 @@ fn facade_aws_bedrock_builds_registers_and_shares_lazy_selector_slot() {
     assert_registry_models!(hub, "bedrock",
         language_model => lang,
         embedding_model => emb,
-        image_model => img,
         rerank_model => rerank,
     );
 }
@@ -2593,28 +2582,32 @@ fn facade_openrouter_exposes_typed_routing_options() {
 
 #[cfg(feature = "perplexity")]
 #[test]
-fn facade_perplexity_exposes_typed_search_options() {
+fn facade_perplexity_exposes_typed_agent_and_embedding_options() {
     use siumai::ProviderOptions;
+    use siumai::core::ReasoningEffort;
     use siumai::providers::perplexity::{
-        PerplexityOptions, PerplexitySearchContextSize, PerplexitySearchMode,
-        PerplexitySearchRecency, PerplexityUserLocation, PerplexityWebSearchOptions,
+        PerplexityAgentOptions, PerplexityAgentReasoning, PerplexityEmbeddingEncodingFormat,
+        PerplexityEmbeddingOptions,
     };
 
-    let options = PerplexityOptions {
-        search_mode: Some(PerplexitySearchMode::Academic),
-        search_recency_filter: Some(PerplexitySearchRecency::Month),
-        web_search_options: Some(PerplexityWebSearchOptions {
-            search_context_size: Some(PerplexitySearchContextSize::Medium),
-            user_location: Some(PerplexityUserLocation {
-                country: Some("US".into()),
-                ..Default::default()
-            }),
+    let options = PerplexityAgentOptions {
+        instructions: Some("Answer concisely.".into()),
+        max_steps: Some(3),
+        reasoning: Some(PerplexityAgentReasoning {
+            effort: Some(ReasoningEffort::Medium),
         }),
         ..Default::default()
     };
     let patch = ProviderOptions::typed(&options).unwrap();
     assert_eq!(patch.namespace().as_str(), "perplexity");
-    assert_eq!(patch.value()["search_mode"], "academic");
+    assert_eq!(patch.value()["max_steps"], 3);
+
+    let embedding_options = PerplexityEmbeddingOptions {
+        encoding_format: Some(PerplexityEmbeddingEncodingFormat::Base64Binary),
+    };
+    let embedding_patch = ProviderOptions::typed(&embedding_options).unwrap();
+    assert_eq!(embedding_patch.namespace().as_str(), "perplexity");
+    assert_eq!(embedding_patch.value()["encoding_format"], "base64_binary");
 }
 
 #[cfg(feature = "alibaba")]

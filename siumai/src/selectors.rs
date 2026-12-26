@@ -301,7 +301,7 @@ define_env_selector!(
 );
 
 define_env_selector!(
-    /// Select a Perplexity Sonar language model using `PERPLEXITY_API_KEY`.
+    /// Select a Perplexity Agent API language model or preset using `PERPLEXITY_API_KEY`.
     "perplexity",
     perplexity,
     "perplexity",

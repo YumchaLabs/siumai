@@ -15,6 +15,7 @@ use siumai_core::{
     ToolChoice, ToolOutcome, ToolResultPart, Usage, UsageUpdate, Warning, WarningKind,
 };
 use siumai_transport::{ReplaySafety, RequestTarget};
+use url::Url;
 
 use crate::extension::v2::{
     DirectResponse, ExecutionContext, PreparedCall, PreparedJsonBody, SseStreamDecoder,
@@ -25,16 +26,16 @@ use siumai_compat_core::http::model_error_context;
 use super::super::chat::invalid_option;
 use super::super::native::{NativeModel, request_error};
 use super::PerplexityProvider;
-use super::codec::{
-    MAX_CITATION_BYTES, MAX_CITATION_TITLE_BYTES, MAX_CITATION_URL_BYTES, MAX_CITATIONS,
-    citation_limit, valid_citation_url,
-};
 use super::options::PerplexityAgentOptions;
 
 pub(super) const AGENT_PROTOCOL_ID: &str = "perplexity.agent";
 pub(super) const AGENT_API_MODE_ID: &str = "agent";
 const AGENT_TARGET: &str = "v1/agent";
 const AGENT_PRESETS: &[&str] = &["fast", "low", "medium", "high", "xhigh"];
+const MAX_CITATIONS: usize = 128;
+const MAX_CITATION_URL_BYTES: usize = 2048;
+const MAX_CITATION_TITLE_BYTES: usize = 4096;
+const MAX_CITATION_BYTES: usize = 128 * 1024;
 
 /// Perplexity Agent API (`POST /v1/agent`) language model handle.
 #[derive(Clone, Debug)]
@@ -999,6 +1000,38 @@ fn insert_or_upgrade_citation(
         indices_by_url.insert(url, content.len());
         content.push(ContentPart::Citation(citation));
     }
+}
+
+fn valid_citation_url(raw: &str) -> bool {
+    let Some((_, authority_and_path)) = raw.split_once("://") else {
+        return false;
+    };
+    let authority = authority_and_path
+        .split(['/', '?', '#'])
+        .next()
+        .unwrap_or_default();
+    // The URL parser may normalize empty userinfo or repair missing slashes.
+    if authority.is_empty()
+        || authority.contains('@')
+        || raw
+            .chars()
+            .any(|ch| ch.is_control() || ch.is_whitespace() || ch == '\\')
+    {
+        return false;
+    }
+    Url::parse(raw).is_ok_and(|url| {
+        matches!(url.scheme(), "http" | "https")
+            && url.has_host()
+            && url.username().is_empty()
+            && url.password().is_none()
+    })
+}
+
+fn citation_limit() -> Error {
+    Error::new(
+        ErrorKind::ResponseLimit,
+        "Perplexity citations exceed their count or byte limit",
+    )
 }
 
 fn collect_unique_queries(target: &mut Vec<String>, queries: Option<&[String]>) {
@@ -2270,5 +2303,62 @@ mod tests {
                         "incomplete".to_owned()
                     ))
         ));
+    }
+
+    #[test]
+    fn citation_url_validation_and_bounds_reject_unsafe_inputs() {
+        assert!(valid_citation_url("https://example.org/papers/fixture"));
+        assert!(valid_citation_url("http://example.org/docs?id=1"));
+        for invalid in [
+            "ftp://example.org/file",
+            "https://user:pass@example.org/file",
+            "https://@example.org/file",
+            "https:///file",
+            "https://example.org/a\\b",
+            "https://example.org/a\nb",
+        ] {
+            assert!(!valid_citation_url(invalid), "expected invalid: {invalid}");
+        }
+
+        let mut tracker = CitationTracker::default();
+        let sanitized = tracker
+            .build_citation(
+                None,
+                "https://example.org/a".to_owned(),
+                Some("A\nB".to_owned()),
+                BTreeMap::new(),
+            )
+            .unwrap();
+        assert!(sanitized.title.is_none());
+
+        let err = tracker
+            .build_citation(
+                None,
+                format!("https://example.org/{}", "x".repeat(MAX_CITATION_URL_BYTES)),
+                None,
+                BTreeMap::new(),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ResponseLimit);
+
+        let err = tracker
+            .build_citation(
+                None,
+                "https://example.org/b".to_owned(),
+                Some("x".repeat(MAX_CITATION_TITLE_BYTES + 1)),
+                BTreeMap::new(),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ResponseLimit);
+
+        let err = tracker
+            .build_citation(
+                None,
+                "ftp://example.org/file".to_owned(),
+                None,
+                BTreeMap::new(),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::Protocol);
     }
 }

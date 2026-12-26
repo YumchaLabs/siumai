@@ -32,7 +32,6 @@ pub(crate) mod language_codec;
 pub(crate) mod media;
 
 #[cfg(any(
-    feature = "alibaba",
     feature = "deepseek",
     feature = "groq",
     feature = "minimax",

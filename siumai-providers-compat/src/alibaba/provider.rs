@@ -6,21 +6,20 @@ use crate::anthropic_compatible::{
     AnthropicCompatibleConfigError, AnthropicCompatibleLanguageModel, AnthropicCompatibleProvider,
 };
 use crate::internal::compat_delegate::{
-    DualLanguageModel, branded_credential, delegate_language_model, resolve_replay_domain,
+    DualLanguageModel, branded_credential, delegate_language_model,
     with_chat_and_responses_defaults,
 };
 use crate::internal::configured::SharedTransports;
-use crate::internal::support::native_claim;
 use crate::openai_compatible::{
     CredentialSourceError, OpenAiCompatibleApiMode, OpenAiCompatibleConfigError,
     OpenAiCompatibleLanguageModel, OpenAiCompatibleProvider, instance_replay_domain,
 };
 use siumai_core::{
-    ApiModeId, ApiStability, EmbeddingModel, EmbeddingModelProvider, Error, ErrorKind, InvalidId,
-    LanguageModelProvider, Model, ModelFamily, ModelId, ModelLookupError, NativeSurfaceKind,
-    PlatformId, ProfileError, ProtocolId, Provider, ProviderId, ProviderInstanceId,
-    ProviderRegistration, ProviderRegistrationError, ProviderScope, ProviderSupportManifest,
-    ReplayDomain, SupportManifestError, VideoModelProvider,
+    ApiModeId, EmbeddingModel, EmbeddingModelProvider, Error, ErrorKind, InvalidId,
+    LanguageModelProvider, Model, ModelFamily, ModelId, ModelLookupError, PlatformId, ProfileError,
+    ProtocolId, Provider, ProviderId, ProviderInstanceId, ProviderRegistration,
+    ProviderRegistrationError, ProviderScope, ProviderSupportManifest, ReplayDomain,
+    SupportManifestError, VideoModelProvider,
 };
 use siumai_transport::{
     EndpointConfig, EndpointError, EndpointPolicy, OfficialOrigin, ProviderHttpTransportSettings,
@@ -30,31 +29,25 @@ use thiserror::Error as ThisError;
 
 use crate::alibaba::embedding::{
     AlibabaEmbeddingModel, AlibabaEmbeddingOptions, AlibabaEmbeddingProfileError,
-    AlibabaEmbeddingRuntime, EMBEDDING_API_MODE_ID, EMBEDDING_PROTOCOL_ID,
-    LEGACY_SINGAPORE_EMBEDDING_BASE_URL, support_profile,
+    AlibabaEmbeddingRuntime, EMBEDDING_API_MODE_ID, EMBEDDING_PROTOCOL_ID, support_profile,
 };
-use crate::alibaba::language::{
-    AlibabaProfileError, LEGACY_SINGAPORE_LANGUAGE_BASE_URL, LEGACY_SINGAPORE_MESSAGES_BASE_URL,
-    PLATFORM_ID, PROVIDER_ID, messages_profile, profile,
-};
+use crate::alibaba::language::{AlibabaProfileError, PROVIDER_ID, messages_profile, profile};
 use crate::alibaba::options::{
     AlibabaChatOptions, AlibabaMessagesOptions, AlibabaResponsesOptions,
 };
 use crate::alibaba::video::{
-    AlibabaVideoDownloadPolicy, AlibabaVideoModel, AlibabaVideoRuntime,
-    LEGACY_SINGAPORE_VIDEO_BASE_URL, VIDEO_API_MODE_ID, VIDEO_PROTOCOL_ID, VIDEO_TEXT_SOURCE,
+    AlibabaVideoDownloadPolicy, AlibabaVideoModel, AlibabaVideoRuntime, VIDEO_API_MODE_ID,
+    VIDEO_PROTOCOL_ID,
 };
 
-pub const LEGACY_SINGAPORE_ORIGIN: &str = "https://dashscope-intl.aliyuncs.com";
+const DEFAULT_DASHSCOPE_LANGUAGE_BASE_URL: &str =
+    "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
 const DASHSCOPE_SHARED_ORIGINS: &[&str] = &[
     "https://dashscope.aliyuncs.com",
-    LEGACY_SINGAPORE_ORIGIN,
+    "https://dashscope-intl.aliyuncs.com",
     "https://dashscope-us.aliyuncs.com",
     "https://cn-hongkong.dashscope.aliyuncs.com",
 ];
-const SUPPORT_VERIFIED_ON: &str = "2026-08-06";
-const LEGACY_SINGAPORE_LANGUAGE_REPLAY_DOMAIN: &str = "legacy-singapore-language-api";
-const LEGACY_SINGAPORE_MESSAGES_REPLAY_DOMAIN: &str = "legacy-singapore-messages-api";
 
 /// Explicit caller-owned Model Studio workspace origin.
 ///
@@ -160,7 +153,7 @@ impl AlibabaProvider {
             .or_else(|| lookup("ALIBABA_API_KEY"))
             .ok_or(AlibabaConfigError::MissingApiKey)?;
         let base_url = lookup("DASHSCOPE_BASE_URL")
-            .unwrap_or_else(|| LEGACY_SINGAPORE_LANGUAGE_BASE_URL.to_owned());
+            .unwrap_or_else(|| DEFAULT_DASHSCOPE_LANGUAGE_BASE_URL.to_owned());
         let language = EndpointConfig::public_custom(base_url)?;
         let embedding = match lookup("DASHSCOPE_NATIVE_BASE_URL") {
             Some(base_url) => Some(EndpointConfig::public_custom(base_url)?),
@@ -366,41 +359,14 @@ impl fmt::Debug for AlibabaProvider {
     }
 }
 
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
-enum EndpointSource {
-    ProviderOwned,
-    CallerControlled,
-}
-
-struct ConfiguredEndpoint {
-    endpoint: EndpointConfig,
-    source: EndpointSource,
-}
-
-impl ConfiguredEndpoint {
-    fn provider_owned(endpoint: EndpointConfig) -> Self {
-        Self {
-            endpoint,
-            source: EndpointSource::ProviderOwned,
-        }
-    }
-
-    fn caller_controlled(endpoint: EndpointConfig) -> Self {
-        Self {
-            endpoint,
-            source: EndpointSource::CallerControlled,
-        }
-    }
-}
-
 pub struct AlibabaProviderBuilder {
     credential: AlibabaCredential,
-    language_endpoint: Option<Result<ConfiguredEndpoint, EndpointError>>,
+    language_endpoint: Option<Result<EndpointConfig, EndpointError>>,
     replay_domain: Option<ReplayDomain>,
-    messages_endpoint: Option<Result<ConfiguredEndpoint, EndpointError>>,
+    messages_endpoint: Option<Result<EndpointConfig, EndpointError>>,
     messages_replay_domain: Option<ReplayDomain>,
-    embedding_endpoint: Option<Result<ConfiguredEndpoint, EndpointError>>,
-    video_endpoint: Option<Result<ConfiguredEndpoint, EndpointError>>,
+    embedding_endpoint: Option<Result<EndpointConfig, EndpointError>>,
+    video_endpoint: Option<Result<EndpointConfig, EndpointError>>,
     video_download_policy: AlibabaVideoDownloadPolicy,
     video_download_limits: TransportLimits,
     video_download_connect_timeout: Option<Duration>,
@@ -441,7 +407,7 @@ impl AlibabaProviderBuilder {
     /// Caller-selected endpoints require a matching [`ReplayDomain::custom`] before `build`.
     /// Endpoint policy and URL spelling never promote this setter to provider-owned support.
     pub fn with_language_endpoint(mut self, endpoint: EndpointConfig) -> Self {
-        self.language_endpoint = Some(Ok(ConfiguredEndpoint::caller_controlled(endpoint)));
+        self.language_endpoint = Some(Ok(endpoint));
         self
     }
 
@@ -449,9 +415,7 @@ impl AlibabaProviderBuilder {
     ///
     /// Call [`Self::with_replay_domain`] with an explicit custom audience before `build`.
     pub fn with_language_base_url(mut self, base_url: impl AsRef<str>) -> Self {
-        self.language_endpoint = Some(
-            EndpointConfig::public_custom(base_url).map(ConfiguredEndpoint::caller_controlled),
-        );
+        self.language_endpoint = Some(EndpointConfig::public_custom(base_url));
         self
     }
 
@@ -460,9 +424,7 @@ impl AlibabaProviderBuilder {
     /// Call [`Self::with_replay_domain`] with a non-secret custom workspace identity before
     /// `build`. The identity is not derived from the workspace URL.
     pub fn with_language_workspace(mut self, workspace: &AlibabaWorkspaceEndpoint) -> Self {
-        self.language_endpoint = Some(Ok(ConfiguredEndpoint::caller_controlled(
-            workspace.language_endpoint(),
-        )));
+        self.language_endpoint = Some(Ok(workspace.language_endpoint()));
         self
     }
 
@@ -472,35 +434,24 @@ impl AlibabaProviderBuilder {
         self
     }
 
-    /// Opt into the historical shared Singapore language endpoint.
-    pub fn with_legacy_singapore_language(mut self) -> Self {
-        self.language_endpoint =
-            Some(legacy_singapore_language_endpoint().map(ConfiguredEndpoint::provider_owned));
-        self
-    }
-
     /// Configure a caller-controlled Anthropic-compatible Messages endpoint.
     ///
     /// The endpoint base must end before `/v1/messages`. Caller-controlled endpoints require a
     /// matching [`ReplayDomain::custom`] through [`Self::with_messages_replay_domain`].
     pub fn with_messages_endpoint(mut self, endpoint: EndpointConfig) -> Self {
-        self.messages_endpoint = Some(Ok(ConfiguredEndpoint::caller_controlled(endpoint)));
+        self.messages_endpoint = Some(Ok(endpoint));
         self
     }
 
     /// Configure a caller-controlled public Messages endpoint base.
     pub fn with_messages_base_url(mut self, base_url: impl AsRef<str>) -> Self {
-        self.messages_endpoint = Some(
-            EndpointConfig::public_custom(base_url).map(ConfiguredEndpoint::caller_controlled),
-        );
+        self.messages_endpoint = Some(EndpointConfig::public_custom(base_url));
         self
     }
 
     /// Configure the caller-controlled Messages endpoint derived from a workspace origin.
     pub fn with_messages_workspace(mut self, workspace: &AlibabaWorkspaceEndpoint) -> Self {
-        self.messages_endpoint = Some(Ok(ConfiguredEndpoint::caller_controlled(
-            workspace.messages_endpoint(),
-        )));
+        self.messages_endpoint = Some(Ok(workspace.messages_endpoint()));
         self
     }
 
@@ -510,41 +461,21 @@ impl AlibabaProviderBuilder {
         self
     }
 
-    /// Opt into the provider-owned historical Singapore Messages endpoint.
-    pub fn with_legacy_singapore_messages(mut self) -> Self {
-        self.messages_endpoint =
-            Some(legacy_singapore_messages_endpoint().map(ConfiguredEndpoint::provider_owned));
-        self
-    }
-
     /// Configure a caller-controlled embedding endpoint.
-    ///
-    /// Use [`Self::with_legacy_singapore_embedding`] for provider-owned verified support.
     pub fn with_embedding_endpoint(mut self, endpoint: EndpointConfig) -> Self {
-        self.embedding_endpoint = Some(Ok(ConfiguredEndpoint::caller_controlled(endpoint)));
+        self.embedding_endpoint = Some(Ok(endpoint));
         self
     }
 
     /// Configure a caller-controlled public embedding endpoint.
     pub fn with_embedding_base_url(mut self, base_url: impl AsRef<str>) -> Self {
-        self.embedding_endpoint = Some(
-            EndpointConfig::public_custom(base_url).map(ConfiguredEndpoint::caller_controlled),
-        );
+        self.embedding_endpoint = Some(EndpointConfig::public_custom(base_url));
         self
     }
 
     /// Configure a caller-controlled workspace embedding endpoint.
     pub fn with_embedding_workspace(mut self, workspace: &AlibabaWorkspaceEndpoint) -> Self {
-        self.embedding_endpoint = Some(Ok(ConfiguredEndpoint::caller_controlled(
-            workspace.embedding_endpoint(),
-        )));
-        self
-    }
-
-    /// Opt into the historical shared Singapore native embedding endpoint.
-    pub fn with_legacy_singapore_embedding(mut self) -> Self {
-        self.embedding_endpoint =
-            Some(legacy_singapore_embedding_endpoint().map(ConfiguredEndpoint::provider_owned));
+        self.embedding_endpoint = Some(Ok(workspace.embedding_endpoint()));
         self
     }
 
@@ -588,12 +519,9 @@ impl AlibabaProviderBuilder {
         }
         let language_replay_domain = language_endpoint
             .as_ref()
-            .map(|configured| {
-                let provider_owned = configured.source == EndpointSource::ProviderOwned;
-                resolve_replay_domain(
+            .map(|_| {
+                custom_replay_domain(
                     self.replay_domain.clone(),
-                    provider_owned,
-                    LEGACY_SINGAPORE_LANGUAGE_REPLAY_DOMAIN,
                     AlibabaConfigError::CustomLanguageEndpointRequiresReplayDomain,
                     AlibabaConfigError::ReplayAudienceMismatch,
                 )
@@ -601,12 +529,9 @@ impl AlibabaProviderBuilder {
             .transpose()?;
         let messages_replay_domain = messages_endpoint
             .as_ref()
-            .map(|configured| {
-                let provider_owned = configured.source == EndpointSource::ProviderOwned;
-                resolve_replay_domain(
+            .map(|_| {
+                custom_replay_domain(
                     self.messages_replay_domain.clone(),
-                    provider_owned,
-                    LEGACY_SINGAPORE_MESSAGES_REPLAY_DOMAIN,
                     AlibabaConfigError::CustomMessagesEndpointRequiresReplayDomain,
                     AlibabaConfigError::MessagesReplayAudienceMismatch,
                 )
@@ -618,11 +543,9 @@ impl AlibabaProviderBuilder {
         let mut transports = SharedTransports::new(auth, &self.http_transport_settings);
         let language = language_endpoint
             .zip(language_replay_domain)
-            .map(|(configured, replay_domain)| {
-                let verified_endpoint = configured.source == EndpointSource::ProviderOwned;
-                let endpoint = configured.endpoint;
+            .map(|(endpoint, replay_domain)| {
                 let transport = transports.get_or_build(endpoint.clone())?;
-                let profile = profile(endpoint, verified_endpoint, replay_domain)?;
+                let profile = profile(endpoint, replay_domain)?;
                 let builder = OpenAiCompatibleProvider::builder_with_transport(profile, transport)
                     .with_provider_instance(instance_id.clone());
                 let builder = with_chat_and_responses_defaults(
@@ -636,11 +559,9 @@ impl AlibabaProviderBuilder {
             .transpose()?;
         let messages = messages_endpoint
             .zip(messages_replay_domain)
-            .map(|(configured, replay_domain)| {
-                let verified_endpoint = configured.source == EndpointSource::ProviderOwned;
-                let endpoint = configured.endpoint;
+            .map(|(endpoint, replay_domain)| {
                 let transport = transports.get_or_build(endpoint.clone())?;
-                let profile = messages_profile(endpoint, verified_endpoint, replay_domain)?;
+                let profile = messages_profile(endpoint, replay_domain)?;
                 let builder =
                     AnthropicCompatibleProvider::builder_with_transport(profile, transport)
                         .with_provider_instance(instance_id.clone())
@@ -649,16 +570,13 @@ impl AlibabaProviderBuilder {
             })
             .transpose()?;
         let embedding = embedding_endpoint
-            .map(|configured| {
-                let verified_endpoint = configured.source == EndpointSource::ProviderOwned;
-                let endpoint = configured.endpoint;
+            .map(|endpoint| {
                 let scope = Arc::new(native_scope(
                     &endpoint,
                     EMBEDDING_PROTOCOL_ID,
                     EMBEDDING_API_MODE_ID,
-                    verified_endpoint,
                 )?);
-                let profile = support_profile(&scope, verified_endpoint)?;
+                let profile = support_profile(&scope)?;
                 let transport = transports.get_or_build(endpoint)?;
                 Ok::<_, AlibabaConfigError>((
                     Arc::new(AlibabaEmbeddingRuntime {
@@ -673,14 +591,11 @@ impl AlibabaProviderBuilder {
             })
             .transpose()?;
         let video = video_endpoint
-            .map(|configured| {
-                let verified_endpoint = configured.source == EndpointSource::ProviderOwned;
-                let endpoint = configured.endpoint;
+            .map(|endpoint| {
                 let scope = Arc::new(native_scope(
                     &endpoint,
                     VIDEO_PROTOCOL_ID,
                     VIDEO_API_MODE_ID,
-                    verified_endpoint,
                 )?);
                 let transport = transports.get_or_build(endpoint)?;
                 let mut downloader =
@@ -694,35 +609,17 @@ impl AlibabaProviderBuilder {
                 if let Some(timeout) = self.video_download_read_timeout {
                     downloader = downloader.with_read_timeout(timeout);
                 }
-                Ok::<_, AlibabaConfigError>((
-                    Arc::new(AlibabaVideoRuntime {
-                        instance_id: instance_id.clone(),
-                        scope,
-                        transport,
-                        downloader: downloader.build()?,
-                        download_policy: self.video_download_policy,
-                    }),
-                    verified_endpoint,
-                ))
+                Ok::<_, AlibabaConfigError>(Arc::new(AlibabaVideoRuntime {
+                    instance_id: instance_id.clone(),
+                    scope,
+                    transport,
+                    downloader: downloader.build()?,
+                    download_policy: self.video_download_policy,
+                }))
             })
             .transpose()?;
         let embedding_profile = embedding.as_ref().map(|(_, profile)| profile.clone());
         let embedding = embedding.map(|(runtime, _)| runtime);
-        let video_claim = video
-            .as_ref()
-            .and_then(|(_, verified_endpoint)| verified_endpoint.then_some(()))
-            .map(|()| {
-                native_claim::<AlibabaConfigError>(
-                    (PROVIDER_ID, PLATFORM_ID),
-                    "video-tasks",
-                    NativeSurfaceKind::Job,
-                    ApiStability::Experimental,
-                    VIDEO_TEXT_SOURCE,
-                    SUPPORT_VERIFIED_ON,
-                )
-            })
-            .transpose()?;
-        let video = video.map(|(runtime, _)| runtime);
         let mut profiles = Vec::new();
         if let Some(language) = &language {
             profiles.push(language.profile().provider_profile().clone());
@@ -736,7 +633,7 @@ impl AlibabaProviderBuilder {
         let support_manifest = Arc::new(ProviderSupportManifest::new(
             ProviderId::new(PROVIDER_ID)?,
             profiles,
-            video_claim,
+            std::iter::empty(),
         )?);
         let language_registration = language
             .as_ref()
@@ -800,8 +697,6 @@ pub trait AlibabaVideoProviderBuilderExt: Sized {
     fn with_video_base_url(self, base_url: impl AsRef<str>) -> Self;
     /// Configure a caller-controlled workspace video endpoint.
     fn with_video_workspace(self, workspace: &AlibabaWorkspaceEndpoint) -> Self;
-    /// Opt into the provider-owned historical Singapore video endpoint.
-    fn with_legacy_singapore_video(self) -> Self;
     fn with_video_download_policy(self, policy: AlibabaVideoDownloadPolicy) -> Self;
     /// Configure bounds for downloading provider-returned video materialization URLs.
     fn with_video_download_limits(self, limits: TransportLimits) -> Self;
@@ -815,28 +710,17 @@ pub trait AlibabaVideoProviderBuilderExt: Sized {
 
 impl AlibabaVideoProviderBuilderExt for AlibabaProviderBuilder {
     fn with_video_endpoint(mut self, endpoint: EndpointConfig) -> Self {
-        self.video_endpoint = Some(Ok(ConfiguredEndpoint::caller_controlled(endpoint)));
+        self.video_endpoint = Some(Ok(endpoint));
         self
     }
 
     fn with_video_base_url(mut self, base_url: impl AsRef<str>) -> Self {
-        self.video_endpoint = Some(
-            EndpointConfig::public_custom(base_url).map(ConfiguredEndpoint::caller_controlled),
-        );
+        self.video_endpoint = Some(EndpointConfig::public_custom(base_url));
         self
     }
 
     fn with_video_workspace(mut self, workspace: &AlibabaWorkspaceEndpoint) -> Self {
-        self.video_endpoint = Some(Ok(ConfiguredEndpoint::caller_controlled(
-            workspace.video_endpoint(),
-        )));
-        self
-    }
-
-    /// Opt into the historical shared Singapore native video endpoint.
-    fn with_legacy_singapore_video(mut self) -> Self {
-        self.video_endpoint =
-            Some(legacy_singapore_video_endpoint().map(ConfiguredEndpoint::provider_owned));
+        self.video_endpoint = Some(Ok(workspace.video_endpoint()));
         self
     }
 
@@ -920,34 +804,24 @@ fn dashscope_native_endpoint(
     Ok(None)
 }
 
-fn legacy_singapore_language_endpoint() -> Result<EndpointConfig, EndpointError> {
-    legacy_singapore_endpoint(LEGACY_SINGAPORE_LANGUAGE_BASE_URL)
-}
-
-fn legacy_singapore_messages_endpoint() -> Result<EndpointConfig, EndpointError> {
-    legacy_singapore_endpoint(LEGACY_SINGAPORE_MESSAGES_BASE_URL)
-}
-
-fn legacy_singapore_embedding_endpoint() -> Result<EndpointConfig, EndpointError> {
-    legacy_singapore_endpoint(LEGACY_SINGAPORE_EMBEDDING_BASE_URL)
-}
-
-fn legacy_singapore_video_endpoint() -> Result<EndpointConfig, EndpointError> {
-    legacy_singapore_endpoint(LEGACY_SINGAPORE_VIDEO_BASE_URL)
-}
-
-fn legacy_singapore_endpoint(base_url: &str) -> Result<EndpointConfig, EndpointError> {
-    EndpointConfig::official(base_url, OfficialOrigin::new(LEGACY_SINGAPORE_ORIGIN)?)
+fn custom_replay_domain(
+    configured: Option<ReplayDomain>,
+    missing: AlibabaConfigError,
+    mismatch: AlibabaConfigError,
+) -> Result<ReplayDomain, AlibabaConfigError> {
+    let domain = configured.ok_or(missing)?;
+    if domain.audience().is_official() {
+        return Err(mismatch);
+    }
+    Ok(domain)
 }
 
 fn native_scope(
     endpoint: &EndpointConfig,
     protocol: &str,
     api_mode: &str,
-    verified_endpoint: bool,
 ) -> Result<ProviderScope, InvalidId> {
     let platform = match endpoint.policy() {
-        _ if verified_endpoint => "alibaba-model-studio",
         EndpointPolicy::LocalExplicit(_) => "local",
         _ => "custom-endpoint",
     };
@@ -975,7 +849,7 @@ pub enum AlibabaConfigError {
     #[error("DASHSCOPE_BASE_URL must be set to the Alibaba OpenAI-compatible base URL")]
     MissingBaseUrl,
     #[error(
-        "Alibaba provider requires an explicit language, Messages, embedding, or video endpoint; configure a workspace endpoint or opt into a named legacy Singapore endpoint"
+        "Alibaba provider requires an explicit language, Messages, embedding, or video endpoint; configure a workspace endpoint or explicit base URL"
     )]
     MissingEndpoint,
     #[error("invalid Alibaba endpoint: {0}")]
@@ -1191,7 +1065,7 @@ mod tests {
             .expose_base_url()
             .as_str()
             .to_owned();
-        assert_eq!(language_url, LEGACY_SINGAPORE_LANGUAGE_BASE_URL);
+        assert_eq!(language_url, DEFAULT_DASHSCOPE_LANGUAGE_BASE_URL);
         let embedding_url = provider
             .embedding
             .as_ref()

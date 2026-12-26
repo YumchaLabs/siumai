@@ -2159,7 +2159,6 @@ dependencies = [
  "futures",
  "http",
  "jiff",
- "miniz_oxide",
  "secrecy",
  "serde",
  "serde_json",

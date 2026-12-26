@@ -1,77 +1,29 @@
-use siumai_core::{
-    ApiStability, ModelFamily, NativeSurfaceKind, ReplayDomain, ReplayDomainId, VerifiedFidelity,
-};
+use siumai_core::{ReplayDomain, ReplayDomainId};
 use siumai_providers_compat::alibaba::{
     AlibabaConfigError, AlibabaCredential, AlibabaProvider, AlibabaWorkspaceEndpoint,
-    LEGACY_SINGAPORE_EMBEDDING_BASE_URL, LEGACY_SINGAPORE_LANGUAGE_BASE_URL,
-    LEGACY_SINGAPORE_MESSAGES_BASE_URL, LEGACY_SINGAPORE_ORIGIN, TEXT_EMBEDDING_V3,
-    TEXT_EMBEDDING_V4,
-    experimental::{AlibabaVideoProviderBuilderExt, LEGACY_SINGAPORE_VIDEO_BASE_URL},
+    experimental::AlibabaVideoProviderBuilderExt,
 };
 use siumai_transport::{EndpointConfig, OfficialOrigin};
 
-fn caller_declared_legacy_endpoint(base_url: &str) -> EndpointConfig {
+const DASHSCOPE_INTL_ORIGIN: &str = "https://dashscope-intl.aliyuncs.com";
+const DASHSCOPE_INTL_LANGUAGE_BASE_URL: &str =
+    "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
+const DASHSCOPE_INTL_MESSAGES_BASE_URL: &str = "https://dashscope-intl.aliyuncs.com/apps/anthropic";
+const DASHSCOPE_INTL_NATIVE_BASE_URL: &str = "https://dashscope-intl.aliyuncs.com/api/v1";
+
+fn caller_declared_dashscope_endpoint(base_url: &str) -> EndpointConfig {
     EndpointConfig::official(
         base_url,
-        OfficialOrigin::new(LEGACY_SINGAPORE_ORIGIN).unwrap(),
+        OfficialOrigin::new(DASHSCOPE_INTL_ORIGIN).unwrap(),
     )
     .unwrap()
 }
 
 #[test]
-fn explicit_legacy_endpoints_publish_exact_verified_support_claims() {
-    let provider = AlibabaProvider::builder(AlibabaCredential::api_key("test-key"))
-        .with_legacy_singapore_language()
-        .with_legacy_singapore_messages()
-        .with_legacy_singapore_embedding()
-        .with_legacy_singapore_video()
-        .build()
-        .unwrap();
-
-    let manifest = provider.support_manifest();
-    assert_eq!(manifest.provider_id().as_str(), "alibaba");
-    assert_eq!(manifest.profiles().len(), 3);
-
-    let language_claims = manifest.profiles()[0].verified_claims().unwrap();
-    assert_eq!(language_claims.len(), 2);
-    assert!(
-        language_claims
-            .iter()
-            .all(|claim| claim.scope().family() == ModelFamily::Language)
-    );
-
-    let embedding = manifest
-        .profiles()
-        .iter()
-        .find(|profile| {
-            profile
-                .verified_claims()
-                .is_some_and(|claims| claims[0].scope().family() == ModelFamily::Embedding)
-        })
-        .unwrap();
-    let embedding_models = embedding
-        .catalog()
-        .unwrap()
-        .iter()
-        .map(|model| model.model().as_str())
-        .collect::<Vec<_>>();
-    assert_eq!(embedding_models, [TEXT_EMBEDDING_V3, TEXT_EMBEDDING_V4]);
-
-    let video = &manifest.native_claims()[0];
-    assert_eq!(video.scope().kind(), NativeSurfaceKind::Job);
-    assert_eq!(
-        video.scope().binding().surface_id().unwrap().as_str(),
-        "video-tasks"
-    );
-    assert_eq!(video.fidelity(), VerifiedFidelity::Native);
-    assert_eq!(video.stability(), ApiStability::Experimental);
-}
-
-#[test]
-fn caller_setters_never_promote_exact_legacy_urls_to_provider_owned() {
+fn caller_setters_never_promote_dashscope_urls_to_verified_claims() {
     let missing_domain = AlibabaProvider::builder(AlibabaCredential::unauthenticated())
-        .with_language_endpoint(caller_declared_legacy_endpoint(
-            LEGACY_SINGAPORE_LANGUAGE_BASE_URL,
+        .with_language_endpoint(caller_declared_dashscope_endpoint(
+            DASHSCOPE_INTL_LANGUAGE_BASE_URL,
         ))
         .build()
         .unwrap_err();
@@ -81,20 +33,20 @@ fn caller_setters_never_promote_exact_legacy_urls_to_provider_owned() {
     ));
 
     let provider = AlibabaProvider::builder(AlibabaCredential::unauthenticated())
-        .with_language_endpoint(caller_declared_legacy_endpoint(
-            LEGACY_SINGAPORE_LANGUAGE_BASE_URL,
+        .with_language_endpoint(caller_declared_dashscope_endpoint(
+            DASHSCOPE_INTL_LANGUAGE_BASE_URL,
         ))
-        .with_embedding_endpoint(caller_declared_legacy_endpoint(
-            LEGACY_SINGAPORE_EMBEDDING_BASE_URL,
+        .with_embedding_endpoint(caller_declared_dashscope_endpoint(
+            DASHSCOPE_INTL_NATIVE_BASE_URL,
         ))
-        .with_messages_endpoint(caller_declared_legacy_endpoint(
-            LEGACY_SINGAPORE_MESSAGES_BASE_URL,
+        .with_messages_endpoint(caller_declared_dashscope_endpoint(
+            DASHSCOPE_INTL_MESSAGES_BASE_URL,
         ))
-        .with_video_endpoint(caller_declared_legacy_endpoint(
-            LEGACY_SINGAPORE_VIDEO_BASE_URL,
+        .with_video_endpoint(caller_declared_dashscope_endpoint(
+            DASHSCOPE_INTL_NATIVE_BASE_URL,
         ))
         .with_replay_domain(ReplayDomain::custom(
-            ReplayDomainId::new("caller-declared-legacy").unwrap(),
+            ReplayDomainId::new("caller-declared-dashscope").unwrap(),
         ))
         .with_messages_replay_domain(ReplayDomain::custom(
             ReplayDomainId::new("caller-declared-messages").unwrap(),
@@ -103,18 +55,18 @@ fn caller_setters_never_promote_exact_legacy_urls_to_provider_owned() {
         .unwrap();
 
     let manifest = provider.support_manifest();
+    assert_eq!(manifest.provider_id().as_str(), "alibaba");
     assert_eq!(manifest.profiles().len(), 3);
     assert!(
-        manifest
-            .profiles()
-            .iter()
-            .all(|profile| profile.generic_claims().is_some())
+        manifest.profiles().iter().all(
+            |profile| profile.generic_claims().is_some() && profile.verified_claims().is_none()
+        )
     );
     assert!(manifest.native_claims().is_empty());
 }
 
 #[test]
-fn workspace_endpoints_never_inherit_legacy_official_claims() {
+fn workspace_endpoints_publish_generic_profiles_for_configured_families() {
     let workspace = AlibabaWorkspaceEndpoint::public_origin(
         "https://workspace-id.ap-southeast-1.maas.aliyuncs.com",
     )
@@ -134,12 +86,12 @@ fn workspace_endpoints_never_inherit_legacy_official_claims() {
         .unwrap();
 
     let manifest = provider.support_manifest();
+    assert_eq!(manifest.provider_id().as_str(), "alibaba");
     assert_eq!(manifest.profiles().len(), 3);
     assert!(
-        manifest
-            .profiles()
-            .iter()
-            .all(|profile| profile.generic_claims().is_some())
+        manifest.profiles().iter().all(
+            |profile| profile.generic_claims().is_some() && profile.verified_claims().is_none()
+        )
     );
     assert!(manifest.native_claims().is_empty());
 }

@@ -4,8 +4,14 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+> Migration guide: [docs/migration/v0.14.md](https://github.com/YumchaLabs/siumai/blob/main/docs/migration/v0.14.md)
+
 ### Breaking Changes
 
+- *(bedrock)* Removed retired Amazon Bedrock InvokeModel image generation and image editing surfaces (`bedrock::image`, `bedrock::image_edit`, `BedrockProvider::{image, image_edit, image_edit_model}`, `BedrockImageModel`, `BedrockImageEditModel`, `BedrockImageOptions`, `BedrockImageEditOptions`, `BedrockImageQuality`, `BedrockImageStyle`, `BedrockOutpaintingMode`, `AMAZON_NOVA_CANVAS`, `AMAZON_TITAN_IMAGE_GENERATOR_V2`) and dropped the `miniz_oxide` PNG mask dependency; Bedrock continues to provide Converse (`bedrock`), InvokeModel embeddings (`bedrock::embedding`), and Agent Runtime Rerank (`bedrock::rerank`).
+- *(perplexity)* Removed retired Perplexity `/v1/sonar` compatibility (`PerplexityApiMode`, `PerplexityLanguageModel::api_mode`, `PerplexityProvider::{api_mode, language_model_with_mode, sonar}`, `PerplexityProviderBuilder::{with_api_mode, with_chat_dialect}`, `PerplexityOptions`, `PerplexitySearchMode`, `PerplexitySearchRecency`, `PerplexitySearchContextSize`, `PerplexityWebSearchOptions`, and `PerplexityUserLocation`); `PerplexityProvider` now serves `/v1/agent` (`PerplexityAgentOptions`) and `/v1/embeddings` (`PerplexityEmbeddingOptions`).
+- *(xai)* Removed retired xAI Chat Completions `search_parameters` compatibility (`XaiChatOptions::{search_parameters, with_search, with_default_search}`, `XaiSearchParameters`, `SearchMode`, `SearchSource`, `WebSearchSource`, `NewsSearchSource`, `XSearchSource`, and `RssSearchSource`); use Responses hosted search tools (`XaiWebSearchTool`, `XaiXSearchTool`) instead.
+- *(alibaba)* Removed `LEGACY_SINGAPORE_*` constants, `AlibabaProviderBuilder::{with_legacy_singapore_language, with_legacy_singapore_messages, with_legacy_singapore_embedding}`, `AlibabaVideoProviderBuilderExt::with_legacy_singapore_video`, and `AlibabaVideoRequest::with_legacy_image_url` (`EmptyLegacyImageUrl`, `InvalidLegacyImageUrl`); use `AlibabaProvider::from_env()`, `AlibabaWorkspaceEndpoint` (`with_*_workspace`), or explicit `with_*_base_url` / `with_*_endpoint`, and `AlibabaVideoRequest::image(...)` / `AlibabaVideoMedia::first_frame(...)`.
 - *(openai/mistral)* Removed the dead `MistralOptions::{document_image_limit, document_page_limit}` fields (which previously failed validation unconditionally) and the redundant `experimental::skills::OpenAiSkillsProviderExt` trait (call inherent `OpenAiProvider::skills()` directly).
 
 ### Added

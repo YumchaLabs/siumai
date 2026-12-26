@@ -1,20 +1,15 @@
-use base64::{Engine, engine::general_purpose::STANDARD};
 use serde_json::json;
-use siumai_core::{
-    CallOptions, EmbeddingModel, EmbeddingRequest, ErrorDetail, ErrorKind, ImageModel,
-    ImageRequest, MediaData, ResourceKind, UsageValue,
-};
+use siumai_core::{CallOptions, EmbeddingModel, EmbeddingRequest, ErrorKind, UsageValue};
 use siumai_provider_bedrock::{
     BedrockEmbeddingDialect, BedrockEmbeddingInputType, BedrockEmbeddingOptions,
-    BedrockEmbeddingTruncate, BedrockEmbeddingType, BedrockImageOptions, BedrockImageQuality,
-    BedrockImageStyle, models,
+    BedrockEmbeddingTruncate, BedrockEmbeddingType, models,
 };
 use wiremock::{
     Mock, MockServer, ResponseTemplate,
     matchers::{body_json, method, path},
 };
 
-use super::{PNG, custom_provider};
+use super::custom_provider;
 
 #[tokio::test]
 async fn titan_v2_invokes_one_input_with_dimensions_normalization_and_float_vectors() {
@@ -188,124 +183,6 @@ async fn embed_rejects_wrong_count_and_non_finite_floats() {
 }
 
 #[tokio::test]
-async fn invokes_nova_canvas_and_titan_image_generator_as_text_image() {
-    let server = MockServer::start().await;
-    let provider = custom_provider(&server);
-    let cases = [
-        (
-            models::AMAZON_NOVA_CANVAS,
-            "/model/amazon.nova-canvas-v1%3A0/invoke",
-            Some(BedrockImageStyle::Photorealism),
-        ),
-        (
-            models::AMAZON_TITAN_IMAGE_GENERATOR_V2,
-            "/model/amazon.titan-image-generator-v2%3A0/invoke",
-            None,
-        ),
-    ];
-    for (id, target, style) in cases {
-        let model = provider.image(id).unwrap();
-        let mut params = json!({"text":"fixture prompt","negativeText":"fixture-negative-canary"});
-        if style.is_some() {
-            params["style"] = json!("PHOTOREALISM");
-        }
-        Mock::given(path(target)).and(body_json(json!({"taskType":"TEXT_IMAGE","textToImageParams":params,
-            "imageGenerationConfig":{"numberOfImages":2,"width":1024,"height":1024,"cfgScale":6.5,"seed":123,"quality":"premium"}})))
-            .respond_with(ResponseTemplate::new(200).set_body_json(json!({"images":[PNG,PNG]}))).expect(1).mount(&server).await;
-        let request = ImageRequest::new("fixture prompt")
-            .unwrap()
-            .with_count(2)
-            .unwrap()
-            .with_size(1024, 1024)
-            .unwrap()
-            .with_format("png")
-            .unwrap();
-        let mut native = BedrockImageOptions::default();
-        native.negative_text = Some("fixture-negative-canary".to_owned());
-        native.cfg_scale = Some(6.5);
-        native.quality = Some(BedrockImageQuality::Premium);
-        native.seed = Some(123);
-        native.style = style;
-        assert!(!format!("{native:?}").contains("canary"));
-        let response = model
-            .generate_image(
-                request,
-                CallOptions::default()
-                    .with_provider_options_for(&model, &native)
-                    .unwrap(),
-            )
-            .await
-            .unwrap();
-        assert_eq!(response.images.len(), 2);
-        let expected = STANDARD.decode(PNG).unwrap();
-        assert!(
-            response
-                .images
-                .iter()
-                .all(|image| image.media_type == "image/png"
-                    && matches!(&image.data, MediaData::Bytes(data) if data.as_ref() == expected))
-        );
-        assert_eq!(response.usage.input_tokens, UsageValue::Unknown);
-    }
-}
-
-#[tokio::test]
-async fn image_failures_preserve_png_bounds_and_never_replay() {
-    let server = MockServer::start().await;
-    let provider = custom_provider(&server);
-    let cases = [
-        (
-            "bad-base64",
-            200,
-            json!({"images":["invalid-private-image-canary"]}),
-            ErrorKind::ProtocolViolation,
-        ),
-        (
-            "not-png",
-            200,
-            json!({"images":["YWJjZA=="]}),
-            ErrorKind::ProtocolViolation,
-        ),
-        (
-            "partial",
-            200,
-            json!({"images":[]}),
-            ErrorKind::PartialResult,
-        ),
-        (
-            "body-error",
-            200,
-            json!({"error":"private-image-canary"}),
-            ErrorKind::Provider,
-        ),
-        (
-            "unavailable",
-            502,
-            json!({"message":"private-image-canary"}),
-            ErrorKind::Unavailable,
-        ),
-    ];
-    for (id, status, payload, expected) in cases {
-        Mock::given(path(format!("/model/{id}/invoke")))
-            .respond_with(ResponseTemplate::new(status).set_body_json(payload))
-            .expect(1)
-            .mount(&server)
-            .await;
-        let error = provider
-            .image(id)
-            .unwrap()
-            .generate_image(
-                ImageRequest::new("private-prompt-canary").unwrap(),
-                CallOptions::default().with_max_attempts(3).unwrap(),
-            )
-            .await
-            .unwrap_err();
-        assert_eq!(error.kind(), expected);
-        assert!(!format!("{error:?} {error}").contains("canary"));
-    }
-}
-
-#[tokio::test]
 async fn opaque_embedding_profile_uses_the_explicit_dialect() {
     let server = MockServer::start().await;
     let provider = custom_provider(&server);
@@ -449,63 +326,4 @@ async fn cohere_quantized_vectors_match_float_width_or_packed_byte_width() {
             );
         }
     }
-}
-
-#[tokio::test]
-async fn historical_image_codecs_report_filtered_counts_and_validate_titan_dimensions() {
-    let server = MockServer::start().await;
-    let provider = custom_provider(&server);
-    let titan = provider
-        .image(models::AMAZON_TITAN_IMAGE_GENERATOR_V2)
-        .unwrap();
-    let nova = provider.image(models::AMAZON_NOVA_CANVAS).unwrap();
-    let request = ImageRequest::new("image prompt").unwrap();
-    let defaults = CallOptions::default();
-    let error = titan
-        .generate_image(
-            request.clone().with_size(640, 640).unwrap(),
-            defaults.clone(),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::Unsupported);
-    assert!(server.received_requests().await.unwrap().is_empty());
-    Mock::given(path("/model/amazon.titan-image-generator-v2%3A0/invoke"))
-        .and(body_json(
-            json!({"taskType":"TEXT_IMAGE","textToImageParams":{"text":"image prompt"},
-            "imageGenerationConfig":{"numberOfImages":1,"width":1173,"height":640}}),
-        ))
-        .respond_with(ResponseTemplate::new(200).set_body_json(json!({"images":[PNG]})))
-        .expect(1)
-        .mount(&server)
-        .await;
-    titan
-        .generate_image(
-            request.clone().with_size(1173, 640).unwrap(),
-            defaults.clone(),
-        )
-        .await
-        .unwrap();
-    Mock::given(path("/model/amazon.nova-canvas-v1%3A0/invoke"))
-        .respond_with(
-            ResponseTemplate::new(200)
-                .set_body_json(json!({"images":[PNG],"error":"moderation-canary"})),
-        )
-        .expect(1)
-        .mount(&server)
-        .await;
-    let error = nova
-        .generate_image(request.with_count(3).unwrap(), defaults)
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind(), ErrorKind::PartialResult);
-    assert_eq!(
-        error.detail(),
-        Some(&ErrorDetail::PartialResult {
-            resource: ResourceKind::ImageOutputs,
-            expected: 3,
-            actual: 1
-        })
-    );
-    assert!(!format!("{error:?} {error}").contains("moderation-canary"));
 }

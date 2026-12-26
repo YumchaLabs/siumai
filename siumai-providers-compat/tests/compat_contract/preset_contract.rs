@@ -1,9 +1,21 @@
 use serde_json::json;
 use siumai_core::{CallOptions, LanguageModel, LanguageRequest, Message};
-use siumai_providers_compat::OpenAiCompatibleLanguageModel;
 use wiremock::matchers::{body_partial_json, method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
+#[cfg(any(
+    feature = "ollama",
+    feature = "openrouter",
+    feature = "azure-openai",
+    feature = "together",
+    feature = "fireworks",
+    feature = "cerebras",
+    feature = "deepinfra",
+    feature = "siliconflow",
+    feature = "nvidia",
+    feature = "lmstudio",
+    feature = "vllm",
+))]
 fn chat_completion(target: &str) -> Mock {
     Mock::given(method("POST"))
         .and(path(target))
@@ -20,7 +32,7 @@ fn chat_completion(target: &str) -> Mock {
         .expect(1)
 }
 
-async fn generate(model: OpenAiCompatibleLanguageModel) {
+async fn generate(model: impl LanguageModel) {
     let response = model
         .generate(
             LanguageRequest::new(vec![Message::user("hi")]),
@@ -541,34 +553,34 @@ async fn presets_forward_direct_and_trusted_connect_settings() {
 
 #[cfg(feature = "perplexity")]
 #[tokio::test]
-async fn perplexity_uses_the_documented_sonar_target() {
-    use siumai_providers_compat::{PerplexityApiMode, PerplexityProvider};
+async fn perplexity_uses_the_documented_agent_target() {
+    use siumai_providers_compat::PerplexityProvider;
 
     let server = MockServer::start().await;
-    chat_completion("/v1/sonar").mount(&server).await;
+    Mock::given(method("POST"))
+        .and(path("/v1/agent"))
+        .and(body_partial_json(json!({"model": "future-model"})))
+        .respond_with(ResponseTemplate::new(200).set_body_json(json!({
+            "id": "resp-agent-1",
+            "model": "future-model",
+            "status": "completed",
+            "output": [{
+                "type": "message",
+                "id": "msg_1",
+                "content": [{"type": "output_text", "text": "hello"}]
+            }]
+        })))
+        .expect(1)
+        .mount(&server)
+        .await;
     let provider = PerplexityProvider::builder()
         .with_base_url(server.uri())
         .with_api_key("perplexity-canary-key")
         .build()
         .unwrap();
-    assert_eq!(provider.api_mode(), PerplexityApiMode::Agent);
-    assert!(
-        provider
-            .language_model("fast")
-            .unwrap()
-            .supports_tool_suppression()
-    );
-    let model = provider.sonar("future-model").unwrap();
-    assert!(!model.supports_tool_suppression());
-    let error = model
-        .generate(
-            LanguageRequest::new(vec![Message::user("hi")]),
-            CallOptions::default().with_tools_disabled(true),
-        )
-        .await
-        .unwrap_err();
-    assert_eq!(error.kind(), siumai_core::ErrorKind::Unsupported);
-    assert!(server.received_requests().await.unwrap().is_empty());
+    assert!(provider.agent("fast").unwrap().supports_tool_suppression());
+    let model = provider.language_model("future-model").unwrap();
+    assert!(model.supports_tool_suppression());
     generate(model).await;
     let requests = server.received_requests().await.unwrap();
     assert_eq!(
@@ -590,6 +602,7 @@ async fn perplexity_uses_the_documented_sonar_target() {
 mod popular_presets {
     use super::*;
     use siumai_core::{ErrorKind, Model};
+    use siumai_providers_compat::OpenAiCompatibleLanguageModel;
     use siumai_transport::{ProviderHttpTransportSettings, TransportLimits};
 
     const KEY: &str = "preset-api-key-canary";

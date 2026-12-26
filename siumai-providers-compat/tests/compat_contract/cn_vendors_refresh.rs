@@ -1,8 +1,15 @@
 use serde_json::{Value, json};
 use siumai_core::{
-    CallOptions, ErrorKind, LanguageModel, LanguageRequest, Message, Model, ModelLifecycle,
-    ProviderOptions, ProviderProfile, ReplayDomain, ReplayDomainId,
+    CallOptions, ErrorKind, LanguageModel, LanguageRequest, Message, Model, ProviderOptions,
+    ReplayDomain, ReplayDomainId,
 };
+#[cfg(any(
+    feature = "deepseek",
+    feature = "minimax",
+    feature = "moonshotai",
+    feature = "volcengine"
+))]
+use siumai_core::{ModelLifecycle, ProviderProfile};
 use siumai_transport::EndpointConfig;
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
@@ -23,6 +30,12 @@ fn request() -> LanguageRequest {
     request
 }
 
+#[cfg(any(
+    feature = "deepseek",
+    feature = "minimax",
+    feature = "moonshotai",
+    feature = "volcengine"
+))]
 fn assert_advisory(profile: &ProviderProfile, model: &str, lifecycle: ModelLifecycle) {
     let catalog = profile.catalog().unwrap();
     let advisories: Vec<_> = catalog
@@ -562,29 +575,31 @@ mod alibaba {
     use siumai_providers_compat::alibaba::{models::*, *};
 
     #[test]
-    fn qwen_catalog_includes_current_and_retiring_ids() {
+    fn qwen_model_constants_and_open_ids_remain_callable() {
+        let workspace = AlibabaWorkspaceEndpoint::public_origin(
+            "https://workspace-id.ap-southeast-1.maas.aliyuncs.com",
+        )
+        .unwrap();
         let provider = AlibabaProvider::builder(AlibabaCredential::api_key("test-key"))
-            .with_legacy_singapore_language()
+            .with_language_workspace(&workspace)
+            .with_replay_domain(replay_domain())
             .build()
             .unwrap();
         let profile = &provider.support_manifest().profiles()[0];
+        assert!(profile.generic_claims().is_some());
         assert_eq!(QWEN4_MAX, "qwen4-max");
         assert_eq!(QWEN3_7_MAX, "qwen3.7-max");
-        assert_advisory(profile, QWEN4_MAX, ModelLifecycle::Active);
-        assert_advisory(
-            profile,
-            QWEN3_MAX,
-            ModelLifecycle::Retired { replacement: None },
-        );
-        for id in [QWEN_PLUS, QWEN_FLASH] {
-            assert_advisory(
-                profile,
-                id,
-                ModelLifecycle::Deprecated { replacement: None },
-            );
-        }
+        assert_eq!(QWEN3_MAX, "qwen3-max");
+        assert_eq!(QWEN_PLUS, "qwen-plus");
+        assert_eq!(QWEN_FLASH, "qwen-flash");
+        assert!(CURRENT_LANGUAGE.contains(&QWEN4_MAX));
         let future = provider.chat_completions("future-qwen-model").unwrap();
         assert_eq!(future.descriptor().model().as_str(), "future-qwen-model");
+        let future_responses = provider.responses("future-qwen-model").unwrap();
+        assert_eq!(
+            future_responses.descriptor().model().as_str(),
+            "future-qwen-model"
+        );
     }
 
     #[tokio::test]

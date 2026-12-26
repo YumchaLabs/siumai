@@ -8,7 +8,6 @@
 ))]
 use siumai_compat_core::support::model_profile;
 #[cfg(any(
-    feature = "alibaba",
     feature = "deepseek",
     feature = "groq",
     feature = "minimax",
@@ -17,7 +16,6 @@ use siumai_compat_core::support::model_profile;
 ))]
 use siumai_compat_core::support::scope;
 #[cfg(any(
-    feature = "alibaba",
     feature = "groq",
     feature = "moonshotai",
     feature = "volcengine",
@@ -27,7 +25,6 @@ use siumai_compat_core::support::verification_date;
 #[cfg(any(feature = "groq", feature = "xai"))]
 use siumai_compat_core::support::{active_models, protocol_evidence, verified_profile};
 #[cfg(any(
-    feature = "alibaba",
     feature = "deepseek",
     feature = "groq",
     feature = "minimax",
@@ -36,7 +33,6 @@ use siumai_compat_core::support::{active_models, protocol_evidence, verified_pro
 ))]
 use siumai_core::ModelFamily;
 #[cfg(any(
-    feature = "alibaba",
     feature = "deepseek",
     feature = "groq",
     feature = "minimax",
@@ -48,7 +44,6 @@ use siumai_core::SupportScope;
 #[cfg(any(feature = "groq", feature = "volcengine", feature = "xai"))]
 use siumai_core::{ApiModeId, ProtocolId, ProviderScope, ReplayDomain};
 #[cfg(any(
-    feature = "alibaba",
     feature = "groq",
     feature = "moonshotai",
     feature = "volcengine",
@@ -69,12 +64,7 @@ use siumai_core::{
 #[cfg(any(feature = "groq", feature = "xai"))]
 use siumai_core::{GenericSupportClaim, ModelCatalog, ProfileId, ProviderProfile};
 use siumai_core::{InvalidId, PlatformId, ProviderId};
-#[cfg(any(
-    feature = "alibaba",
-    feature = "moonshotai",
-    feature = "volcengine",
-    feature = "xai"
-))]
+#[cfg(any(feature = "moonshotai", feature = "volcengine", feature = "xai"))]
 use siumai_core::{
     NativeSupportScope, NativeSurfaceId, NativeSurfaceKind, NativeVerificationEvidence,
     OfficialSource, VerifiedNativeSupportClaim,
@@ -83,7 +73,6 @@ use siumai_core::{
 use siumai_transport::{EndpointConfig, EndpointPolicy};
 
 #[cfg(any(
-    feature = "alibaba",
     feature = "deepseek",
     feature = "groq",
     feature = "minimax",
@@ -218,12 +207,7 @@ impl MediaProfile<'_> {
     }
 }
 
-#[cfg(any(
-    feature = "alibaba",
-    feature = "moonshotai",
-    feature = "volcengine",
-    feature = "xai"
-))]
+#[cfg(any(feature = "moonshotai", feature = "volcengine", feature = "xai"))]
 pub(crate) fn native_claim<E>(
     identity: (&str, &str),
     surface: &str,

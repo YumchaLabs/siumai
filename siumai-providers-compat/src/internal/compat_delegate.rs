@@ -177,7 +177,6 @@ pub(crate) fn with_chat_and_responses_defaults<E: From<serde_json::Error>>(
 }
 
 #[cfg(any(
-    feature = "alibaba",
     feature = "deepseek",
     feature = "groq",
     feature = "minimax",
@@ -212,7 +211,6 @@ pub(crate) fn chat_and_responses_profile<E: From<crate::OpenAiCompatibleConfigEr
 }
 
 #[cfg(any(
-    feature = "alibaba",
     feature = "deepseek",
     feature = "groq",
     feature = "moonshotai",

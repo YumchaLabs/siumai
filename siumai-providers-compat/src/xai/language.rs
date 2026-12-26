@@ -244,10 +244,6 @@ impl ChatCodecPolicy for XaiChatCodecPolicy {
         mut extra: BTreeMap<String, Value>,
     ) -> Result<PreparedChatCall, Error> {
         normalize_language_aliases(&mut extra);
-        normalize_alias(&mut extra, "searchParameters", "search_parameters");
-        if let Some(search) = extra.get_mut("search_parameters") {
-            normalize_search_parameters(search)?;
-        }
         let options: XaiChatOptions = parse_options(
             &extra,
             "xAI Chat Completions options have an invalid shape",
@@ -397,45 +393,6 @@ fn normalize_alias(extra: &mut BTreeMap<String, Value>, alias: &str, wire: &str)
     }
 }
 
-fn normalize_search_parameters(value: &mut Value) -> Result<(), Error> {
-    let object = value
-        .as_object_mut()
-        .ok_or_else(|| invalid("xAI search_parameters must be an object"))?;
-    for (alias, wire) in [
-        ("returnCitations", "return_citations"),
-        ("maxSearchResults", "max_search_results"),
-        ("fromDate", "from_date"),
-        ("toDate", "to_date"),
-    ] {
-        normalize_map_alias(object, alias, wire);
-    }
-    if let Some(sources) = object.get_mut("sources").and_then(Value::as_array_mut) {
-        for source in sources {
-            let source = source
-                .as_object_mut()
-                .ok_or_else(|| invalid("xAI search source must be an object"))?;
-            for (alias, wire) in [
-                ("allowedWebsites", "allowed_websites"),
-                ("excludedWebsites", "excluded_websites"),
-                ("safeSearch", "safe_search"),
-                ("excludedXHandles", "excluded_x_handles"),
-                ("includedXHandles", "included_x_handles"),
-                ("postFavoriteCount", "post_favorite_count"),
-                ("postViewCount", "post_view_count"),
-            ] {
-                normalize_map_alias(source, alias, wire);
-            }
-        }
-    }
-    Ok(())
-}
-
-fn normalize_map_alias(object: &mut Map<String, Value>, alias: &str, wire: &str) {
-    if let Some(value) = object.remove(alias) {
-        object.entry(wire.to_string()).or_insert(value);
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use serde_json::json;
@@ -449,7 +406,7 @@ mod tests {
     use super::*;
     use crate::xai::provider_options::{
         XaiChatReasoningEffort, XaiReasoningSummary, XaiResponseInclude,
-        XaiResponsesReasoningEffort, XaiSearchParameters, XaiServiceTier,
+        XaiResponsesReasoningEffort, XaiServiceTier,
     };
     use crate::xai::tools::{
         XaiFileSearchTool, XaiImageGenerationAction, XaiMcpTool, XaiResponsesTool,
@@ -485,9 +442,8 @@ mod tests {
     }
 
     #[test]
-    fn chat_options_normalize_search_fields_without_model_allowlisting() {
+    fn chat_options_normalize_fields_without_model_allowlisting() {
         let options = XaiChatOptions::new()
-            .with_search(XaiSearchParameters::default())
             .with_service_tier(XaiServiceTier::Priority)
             .with_safety_identifier("test-user-hash")
             .with_reasoning_effort(XaiChatReasoningEffort::XHigh)
@@ -510,7 +466,6 @@ mod tests {
                 extra,
             )
             .expect("prepare Chat request");
-        assert_eq!(prepared.extra["search_parameters"], serde_json::json!({}));
         assert_eq!(prepared.extra["service_tier"], "priority");
         assert_eq!(prepared.extra["safety_identifier"], "test-user-hash");
         assert_eq!(prepared.extra["reasoning_effort"], "xhigh");

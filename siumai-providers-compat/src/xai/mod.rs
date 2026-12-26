@@ -15,9 +15,8 @@ mod video;
 
 pub use crate::openai_compatible::{CredentialSourceError, DynamicCredentialSource};
 pub use provider_options::{
-    NewsSearchSource, RssSearchSource, SearchMode, SearchSource, WebSearchSource, XSearchSource,
     XaiChatOptions, XaiChatReasoningEffort, XaiReasoningSummary, XaiResponseInclude,
-    XaiResponsesOptions, XaiResponsesReasoningEffort, XaiSearchParameters, XaiServiceTier,
+    XaiResponsesOptions, XaiResponsesReasoningEffort, XaiServiceTier,
 };
 pub use providers::xai::{
     XaiConfigError, XaiCredential, XaiDeletedFile, XaiErrorData, XaiErrorPayload, XaiFile,
