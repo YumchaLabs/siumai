@@ -399,7 +399,7 @@ impl ResponsesStreamDecoder {
         &mut self,
         response: &ResponseWire,
     ) -> Result<Vec<LanguageStreamEvent>, Error> {
-        if response.id.trim().is_empty() || response.model.trim().is_empty() {
+        if response.id.trim().is_empty() {
             return Err(protocol_error(
                 "OpenAI Responses lifecycle event omitted response identity",
             ));
@@ -413,24 +413,18 @@ impl ResponsesStreamDecoder {
                 "OpenAI Responses stream changed its response ID",
             ));
         }
-        let model = ModelId::new(response.model.clone()).map_err(|source| {
-            Error::new(
-                ErrorKind::Protocol,
-                "OpenAI Responses stream contained an invalid model ID",
-            )
-            .with_source(source)
-        })?;
-        if self
-            .response_model
-            .as_ref()
-            .is_some_and(|existing| existing != &model)
-        {
-            return Err(protocol_error(
-                "OpenAI Responses stream changed its model ID",
-            ));
-        }
         self.response_id.get_or_insert_with(|| response.id.clone());
-        self.response_model.get_or_insert(model);
+        let trimmed_model = response.model.trim();
+        if self.response_model.is_none() && !trimmed_model.is_empty() {
+            let model = ModelId::new(trimmed_model).map_err(|source| {
+                Error::new(
+                    ErrorKind::Protocol,
+                    "OpenAI Responses stream contained an invalid model ID",
+                )
+                .with_source(source)
+            })?;
+            self.response_model = Some(model);
+        }
         if self.started {
             return Ok(Vec::new());
         }
@@ -459,6 +453,12 @@ impl LanguageStreamDecoder for ResponsesStreamDecoder {
     }
 
     fn decode(&mut self, frame: &Self::ProtocolFrame) -> Result<Vec<LanguageStreamEvent>, Error> {
+        self.lifecycle
+            .ensure_decode_allowed()
+            .map_err(Error::from)?;
+        if frame.trim().is_empty() {
+            return Ok(Vec::new());
+        }
         Ok(self.decode_native(frame)?.into_portable_events())
     }
 

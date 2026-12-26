@@ -60,6 +60,20 @@ pub enum ChatCompletionsStreamEndPolicy {
     DoneOrCleanEofAfterFinishReason,
 }
 
+/// Policy for handling mid-stream `id` or `model` changes across Chat Completions chunks.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+#[non_exhaustive]
+pub enum ChatCompletionsStreamIdentityPolicy {
+    /// Reject conflicting non-empty response `id` or `model` values across chunks (default on
+    /// [`ChatCompletionsDialect::generic`]).
+    #[default]
+    Strict,
+    /// Preserve the first established response `id` and `model` and attach a deduplicated
+    /// sanitized [`siumai_core::Warning`] instead of failing the stream (default on
+    /// [`ChatCompletionsDialect::openai_compatible`]).
+    PreserveFirst,
+}
+
 /// Explicit wire format accepted for `input_audio` user content parts.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
 #[non_exhaustive]
@@ -161,6 +175,8 @@ pub struct ChatCompletionsDialect {
     stream_usage: bool,
     stream_choice_usage: bool,
     stream_end_policy: ChatCompletionsStreamEndPolicy,
+    stream_identity_policy: ChatCompletionsStreamIdentityPolicy,
+    allow_done_without_finish_reason: bool,
 }
 
 impl Default for ChatCompletionsDialect {
@@ -183,6 +199,8 @@ impl Default for ChatCompletionsDialect {
             stream_usage: true,
             stream_choice_usage: false,
             stream_end_policy: ChatCompletionsStreamEndPolicy::default(),
+            stream_identity_policy: ChatCompletionsStreamIdentityPolicy::default(),
+            allow_done_without_finish_reason: false,
         }
     }
 }
@@ -192,14 +210,20 @@ impl ChatCompletionsDialect {
         Self::default()
     }
 
-    /// Read common reasoning aliases, decode `thinking` content blocks, and replay assistant
-    /// reasoning as `reasoning_content`. All other settings follow [`Self::generic`].
+    /// Read common reasoning aliases, decode `thinking` content blocks, replay assistant
+    /// reasoning as `reasoning_content`, accept clean SSE EOF after `finish_reason`, allow
+    /// `[DONE]` to complete a stream that omitted `finish_reason`, and preserve the first
+    /// established stream `id`/`model` with a warning on relay drift. All other settings follow
+    /// [`Self::generic`].
     pub fn openai_compatible() -> Self {
         let primary = WireFieldName("reasoning_content".into());
         Self::generic()
             .with_reasoning_input_field(primary.clone())
             .with_reasoning_output_fields([primary, WireFieldName("reasoning".into())])
             .with_content_thinking_mode(ContentThinkingMode::DecodeOnly)
+            .with_stream_end_policy(ChatCompletionsStreamEndPolicy::DoneOrCleanEofAfterFinishReason)
+            .with_stream_identity_policy(ChatCompletionsStreamIdentityPolicy::PreserveFirst)
+            .with_allow_done_without_finish_reason(true)
     }
 
     pub fn with_developer_role(mut self, supported: bool) -> Self {
@@ -336,11 +360,34 @@ impl ChatCompletionsDialect {
 
     /// Select the explicit wire evidence that completes an established stream.
     ///
-    /// Keep the default for generic OpenAI-compatible profiles. The clean-EOF
-    /// policy is for evidence-backed provider dialects and still requires a
-    /// complete SSE frame plus a decoded `finish_reason`.
+    /// Keep the default on [`Self::generic`] for official OpenAI Chat Completions.
+    /// The clean-EOF policy still requires a complete SSE frame plus a decoded
+    /// `finish_reason`.
     pub fn with_stream_end_policy(mut self, policy: ChatCompletionsStreamEndPolicy) -> Self {
         self.stream_end_policy = policy;
+        self
+    }
+
+    /// Select how mid-stream changes to response `id` or `model` are handled.
+    ///
+    /// [`Self::generic`] defaults to [`ChatCompletionsStreamIdentityPolicy::Strict`], while
+    /// [`Self::openai_compatible`] defaults to
+    /// [`ChatCompletionsStreamIdentityPolicy::PreserveFirst`].
+    pub fn with_stream_identity_policy(
+        mut self,
+        policy: ChatCompletionsStreamIdentityPolicy,
+    ) -> Self {
+        self.stream_identity_policy = policy;
+        self
+    }
+
+    /// Allow a `[DONE]` sentinel to complete a stream even when no `finish_reason` chunk arrived.
+    ///
+    /// Keep this disabled on [`Self::generic`] for official OpenAI Chat Completions. When
+    /// enabled (as in [`Self::openai_compatible`]), a `[DONE]` sentinel without an earlier
+    /// `finish_reason` infers `tool_calls` if tool calls were accumulated, or `stop` otherwise.
+    pub fn with_allow_done_without_finish_reason(mut self, supported: bool) -> Self {
+        self.allow_done_without_finish_reason = supported;
         self
     }
 
@@ -449,6 +496,16 @@ impl ChatCompletionsDialect {
         self.stream_end_policy
     }
 
+    /// Return the configured Chat Completions stream-identity drift policy.
+    pub const fn stream_identity_policy(&self) -> ChatCompletionsStreamIdentityPolicy {
+        self.stream_identity_policy
+    }
+
+    /// Return whether a `[DONE]` sentinel may complete a stream that omitted `finish_reason`.
+    pub const fn allows_done_without_finish_reason(&self) -> bool {
+        self.allow_done_without_finish_reason
+    }
+
     pub(crate) fn validate_reasoning_configuration(&self) -> Result<(), DialectError> {
         for field in self.reasoning_input_field().into_iter().chain(
             self.reasoning_output_fields()
@@ -498,6 +555,24 @@ mod tests {
             dialect.reasoning_output_fields(),
             &[primary.clone(), alias.clone()]
         );
+        assert_eq!(
+            dialect.stream_end_policy(),
+            ChatCompletionsStreamEndPolicy::DoneOrCleanEofAfterFinishReason
+        );
+        assert_eq!(
+            dialect.stream_identity_policy(),
+            ChatCompletionsStreamIdentityPolicy::PreserveFirst
+        );
+        assert!(dialect.allows_done_without_finish_reason());
+        assert_eq!(
+            ChatCompletionsDialect::generic().stream_end_policy(),
+            ChatCompletionsStreamEndPolicy::DoneSentinel
+        );
+        assert_eq!(
+            ChatCompletionsDialect::generic().stream_identity_policy(),
+            ChatCompletionsStreamIdentityPolicy::Strict
+        );
+        assert!(!ChatCompletionsDialect::generic().allows_done_without_finish_reason());
         assert_eq!(
             dialect
                 .clone()

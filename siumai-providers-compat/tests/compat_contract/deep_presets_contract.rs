@@ -849,7 +849,6 @@ mod mistral {
             strict_json_schema: Some(true),
             reasoning_effort: Some(ReasoningEffort::High),
             prompt_mode: Some(MistralPromptMode::Reasoning),
-            ..Default::default()
         };
         let call = CallOptions::default()
             .with_provider_options_for(&model, &options)
@@ -871,21 +870,11 @@ mod mistral {
     async fn chat_rejects_unsupported_and_protected_options_before_http() {
         let server = MockServer::start().await;
         let model = provider(&server).language_model("future-model").unwrap();
-        for options in [
-            MistralOptions {
-                document_image_limit: Some(2),
-                ..Default::default()
-            },
-            MistralOptions {
-                document_page_limit: Some(2),
-                ..Default::default()
-            },
+        for legacy in [
+            json!({"document_image_limit": 2}),
+            json!({"document_page_limit": 2}),
         ] {
-            assert!(
-                CallOptions::default()
-                    .with_provider_options_for(&model, &options)
-                    .is_err()
-            );
+            assert!(serde_json::from_value::<MistralOptions>(legacy).is_err());
         }
         let strict = MistralOptions {
             strict_json_schema: Some(true),

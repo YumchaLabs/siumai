@@ -316,6 +316,14 @@ impl StreamEventWire {
     }
 }
 
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Debug, Deserialize)]
 pub(crate) struct StreamMessageStartWire {
     pub id: String,
@@ -326,7 +334,7 @@ pub(crate) struct StreamMessageStartWire {
     pub stop_reason: Option<String>,
     pub stop_sequence: Option<String>,
     pub stop_details: Option<Value>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     pub usage: UsageWire,
     #[serde(flatten)]
     pub extra: BTreeMap<String, Value>,

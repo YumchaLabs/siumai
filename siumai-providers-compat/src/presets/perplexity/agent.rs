@@ -625,13 +625,21 @@ fn apply_raw_agent_options(
     Ok(())
 }
 
+fn null_as_default<'de, D, T>(deserializer: D) -> Result<T, D::Error>
+where
+    D: serde::Deserializer<'de>,
+    T: Default + Deserialize<'de>,
+{
+    Ok(Option::deserialize(deserializer)?.unwrap_or_default())
+}
+
 #[derive(Deserialize)]
 struct AgentResponseWire {
     #[serde(default)]
     id: Option<String>,
     #[serde(default)]
     model: Option<String>,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "null_as_default")]
     output: Vec<AgentOutputItemWire>,
     #[serde(default)]
     status: Option<String>,
@@ -645,6 +653,7 @@ struct AgentResponseWire {
 
 #[derive(Deserialize)]
 struct AgentIncompleteDetailsWire {
+    #[serde(default, deserialize_with = "null_as_default")]
     reason: String,
 }
 
@@ -826,12 +835,9 @@ fn decode_agent_response(
                 }
             }
             "function_call" => {
-                if let (Some(call_id), Some(name)) = (item.call_id, item.name) {
-                    let arguments = item.arguments.unwrap_or_default();
-                    has_function_call = true;
-                    let tool_call = parse_tool_call(call_id, name, &arguments)?;
-                    content.push(ContentPart::ToolCall(tool_call));
-                }
+                let (_, tool_call) = decode_function_call(item.call_id, item.name, item.arguments)?;
+                has_function_call = true;
+                content.push(ContentPart::ToolCall(tool_call));
             }
             _ => {}
         }
@@ -1003,6 +1009,22 @@ fn collect_unique_queries(target: &mut Vec<String>, queries: Option<&[String]>) 
     }
 }
 
+fn decode_function_call(
+    call_id: Option<String>,
+    name: Option<String>,
+    arguments: Option<String>,
+) -> Result<(String, ToolCall), Error> {
+    let call_id = call_id.filter(|id| !id.trim().is_empty()).ok_or_else(|| {
+        Error::protocol_violation("Perplexity Agent function_call item omitted call_id")
+    })?;
+    let name = name.filter(|name| !name.trim().is_empty()).ok_or_else(|| {
+        Error::protocol_violation("Perplexity Agent function_call item omitted name")
+    })?;
+    let raw_arguments = arguments.unwrap_or_default();
+    let tool_call = parse_tool_call(call_id, name, &raw_arguments)?;
+    Ok((raw_arguments, tool_call))
+}
+
 fn parse_tool_call(call_id: String, name: String, raw_arguments: &str) -> Result<ToolCall, Error> {
     if raw_arguments.len() > siumai_core::DEFAULT_TOOL_INPUT_BYTE_LIMIT {
         return Err(Error::new(
@@ -1157,6 +1179,8 @@ struct AgentChunkWire {
     contents: Option<Vec<AgentFetchedContentWire>>,
     #[serde(default)]
     error: Option<AgentErrorWire>,
+    #[serde(default)]
+    code: Option<String>,
 }
 
 struct TextStreamState {
@@ -1181,7 +1205,7 @@ struct AgentStreamDecoder {
     collected_citations: Vec<Citation>,
     citation_indices_by_url: BTreeMap<String, usize>,
     search_queries: Vec<String>,
-    seen_function_calls: BTreeSet<String>,
+    seen_function_calls: BTreeMap<String, ToolCall>,
     tool_calls: Vec<ToolCall>,
     usage: Usage,
     last_usage_wire: Option<AgentUsageWire>,
@@ -1206,7 +1230,7 @@ impl AgentStreamDecoder {
             collected_citations: Vec::new(),
             citation_indices_by_url: BTreeMap::new(),
             search_queries: Vec::new(),
-            seen_function_calls: BTreeSet::new(),
+            seen_function_calls: BTreeMap::new(),
             tool_calls: Vec::new(),
             usage: Usage::default(),
             last_usage_wire: None,
@@ -1234,29 +1258,41 @@ impl AgentStreamDecoder {
         content_index: Option<usize>,
     ) -> String {
         let content_slot = content_index.unwrap_or(0);
-        if let Some(id) = item_id.filter(|id| !id.is_empty()) {
-            let resolved = match content_index {
+        let explicit_id = item_id
+            .filter(|id| !id.is_empty())
+            .map(|id| match content_index {
                 None | Some(0) => id.to_owned(),
                 Some(index) => format!("{id}:{index}"),
-            };
+            });
+        if let Some(ref resolved) = explicit_id
+            && self.text_states.contains_key(resolved)
+        {
             if let Some(out_idx) = output_index {
                 self.output_index_text_ids
-                    .insert((out_idx, content_slot), resolved.clone());
+                    .entry((out_idx, content_slot))
+                    .or_insert_with(|| resolved.clone());
             }
-            return resolved;
+            return resolved.clone();
         }
         if let Some(out_idx) = output_index
             && let Some(existing) = self.output_index_text_ids.get(&(out_idx, content_slot))
         {
             return existing.clone();
         }
-        let base = output_index
-            .map(|index| index.to_string())
-            .unwrap_or_else(|| "text".to_owned());
-        match content_index {
-            None | Some(0) => base,
-            Some(index) => format!("{base}:{index}"),
+        let resolved = explicit_id.unwrap_or_else(|| {
+            let base = output_index
+                .map(|index| index.to_string())
+                .unwrap_or_else(|| "text".to_owned());
+            match content_index {
+                None | Some(0) => base,
+                Some(index) => format!("{base}:{index}"),
+            }
+        });
+        if let Some(out_idx) = output_index {
+            self.output_index_text_ids
+                .insert((out_idx, content_slot), resolved.clone());
         }
+        resolved
     }
 
     fn emit_text_delta(
@@ -1292,18 +1328,30 @@ impl AgentStreamDecoder {
         id: String,
         full_text: Option<&str>,
         events: &mut Vec<LanguageStreamEvent>,
-    ) {
-        if self.text_states.get(&id).is_some_and(|state| state.ended) {
-            return;
+    ) -> Result<(), Error> {
+        if let Some(state) = self.text_states.get(&id)
+            && state.ended
+        {
+            if let Some(full_text) = full_text
+                && full_text != state.text
+            {
+                return Err(Error::protocol_violation(
+                    "Perplexity Agent terminal text conflicted with streamed deltas",
+                ));
+            }
+            return Ok(());
         }
         if let Some(full_text) = full_text {
             let emitted = self
                 .text_states
                 .get(&id)
                 .map_or("", |state| state.text.as_str());
-            if let Some(remainder) = full_text.strip_prefix(emitted)
-                && !remainder.is_empty()
-            {
+            let Some(remainder) = full_text.strip_prefix(emitted) else {
+                return Err(Error::protocol_violation(
+                    "Perplexity Agent terminal text conflicted with streamed deltas",
+                ));
+            };
+            if !remainder.is_empty() {
                 self.emit_text_delta(id.clone(), remainder.to_owned(), events);
             }
         }
@@ -1313,6 +1361,7 @@ impl AgentStreamDecoder {
             state.ended = true;
             events.push(LanguageStreamEvent::TextEnd { id });
         }
+        Ok(())
     }
 
     fn emit_reasoning_delta(
@@ -1375,7 +1424,7 @@ impl AgentStreamDecoder {
                             output_index,
                             Some(content_index),
                         );
-                        self.finish_text(id, part.text.as_deref(), events);
+                        self.finish_text(id, part.text.as_deref(), events)?;
                     }
                     for annotation in part.annotations.unwrap_or_default() {
                         if let Some(url) = annotation.url {
@@ -1405,25 +1454,35 @@ impl AgentStreamDecoder {
                 }
             }
             "function_call" => {
-                if let (Some(call_id), Some(name)) = (item.call_id, item.name)
-                    && self.seen_function_calls.insert(call_id.clone())
-                {
-                    let arguments = item.arguments.unwrap_or_default();
-                    let tool_call = parse_tool_call(call_id.clone(), name.clone(), &arguments)?;
-                    events.push(LanguageStreamEvent::ToolInputStart {
-                        id: call_id.clone(),
-                        name,
-                        owner: ExecutionOwner::Local,
-                    });
-                    if !arguments.is_empty() {
-                        events.push(LanguageStreamEvent::ToolInputDelta {
-                            id: call_id,
-                            delta: arguments,
-                        });
+                let (raw_arguments, tool_call) =
+                    decode_function_call(item.call_id, item.name, item.arguments)?;
+                if let Some(existing) = self.seen_function_calls.get(tool_call.id()) {
+                    if existing.name() != tool_call.name()
+                        || existing.arguments() != tool_call.arguments()
+                    {
+                        return Err(Error::protocol_violation(
+                            "Perplexity Agent stream emitted conflicting function call for the same call_id",
+                        ));
                     }
-                    events.push(LanguageStreamEvent::ToolCall(tool_call.clone()));
-                    self.tool_calls.push(tool_call);
+                    return Ok(());
                 }
+                let call_id = tool_call.id().to_owned();
+                let name = tool_call.name().to_owned();
+                self.seen_function_calls
+                    .insert(call_id.clone(), tool_call.clone());
+                events.push(LanguageStreamEvent::ToolInputStart {
+                    id: call_id.clone(),
+                    name,
+                    owner: ExecutionOwner::Local,
+                });
+                if !raw_arguments.is_empty() {
+                    events.push(LanguageStreamEvent::ToolInputDelta {
+                        id: call_id,
+                        delta: raw_arguments,
+                    });
+                }
+                events.push(LanguageStreamEvent::ToolCall(tool_call.clone()));
+                self.tool_calls.push(tool_call);
             }
             _ => {}
         }
@@ -1557,7 +1616,7 @@ impl SseStreamDecoder for AgentStreamDecoder {
                     chunk.output_index,
                     chunk.content_index,
                 );
-                self.finish_text(id, chunk.text.as_deref(), &mut events);
+                self.finish_text(id, chunk.text.as_deref(), &mut events)?;
             }
             "response.reasoning.started" => {
                 self.ensure_started(&mut events);
@@ -1609,8 +1668,6 @@ impl SseStreamDecoder for AgentStreamDecoder {
                 }
             }
             "response.completed" | "response.incomplete" => {
-                let mut status = None;
-                let mut incomplete_reason = None;
                 let response_wire = chunk.response;
                 if let Some(ref response) = response_wire {
                     if response.id.is_some() {
@@ -1623,7 +1680,66 @@ impl SseStreamDecoder for AgentStreamDecoder {
                         self.response_model = Some(parsed);
                     }
                 }
+                let nested_status = response_wire
+                    .as_ref()
+                    .and_then(|response| response.status.as_deref());
+                let nested_error = response_wire
+                    .as_ref()
+                    .and_then(|response| response.error.as_ref())
+                    .or(chunk.error.as_ref());
+                if nested_error.is_some() || nested_status == Some("failed") {
+                    if let Some(usage_wire) = response_wire
+                        .as_ref()
+                        .and_then(|response| response.usage.as_ref())
+                    {
+                        self.usage = convert_usage(Some(usage_wire));
+                    }
+                    self.close_open_blocks(&mut events);
+                    self.terminal_seen = true;
+                    events.push(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
+                        error: agent_failure_error(nested_error),
+                        partial: self.partial_output(),
+                    }));
+                    return Ok(events);
+                }
+                if nested_status == Some("cancelled") {
+                    if let Some(usage_wire) = response_wire
+                        .as_ref()
+                        .and_then(|response| response.usage.as_ref())
+                    {
+                        self.usage = convert_usage(Some(usage_wire));
+                    }
+                    let reason = response_wire
+                        .as_ref()
+                        .and_then(|response| response.incomplete_details.as_ref())
+                        .map(|details| details.reason.as_str())
+                        .filter(|reason| !reason.is_empty())
+                        .unwrap_or("Perplexity Agent response was cancelled")
+                        .to_owned();
+                    self.close_open_blocks(&mut events);
+                    self.terminal_seen = true;
+                    events.push(LanguageStreamEvent::Terminal(StreamTerminal::Cancelled {
+                        reason,
+                        partial: self.partial_output(),
+                    }));
+                    return Ok(events);
+                }
+                match (chunk.event_type.as_str(), nested_status) {
+                    ("response.incomplete", Some("completed" | "in_progress" | "queued")) => {
+                        return Err(Error::protocol_violation(
+                            "Perplexity Agent response.incomplete event contradicted its response status",
+                        ));
+                    }
+                    ("response.completed", Some("incomplete" | "in_progress" | "queued")) => {
+                        return Err(Error::protocol_violation(
+                            "Perplexity Agent response.completed event contradicted its response status",
+                        ));
+                    }
+                    _ => {}
+                }
                 self.ensure_started(&mut events);
+                let mut status = None;
+                let mut incomplete_reason = None;
                 if let Some(response) = response_wire {
                     status = response.status;
                     incomplete_reason = response.incomplete_details.map(|details| details.reason);
@@ -1695,11 +1811,32 @@ impl SseStreamDecoder for AgentStreamDecoder {
                     response: Box::new(response),
                 }));
             }
-            "response.failed" => {
+            "response.failed" | "error" => {
+                if let Some(usage_wire) = chunk
+                    .response
+                    .as_ref()
+                    .and_then(|response| response.usage.as_ref())
+                {
+                    self.usage = convert_usage(Some(usage_wire));
+                }
+                let top_level_error = chunk.code.map(|code| AgentErrorWire {
+                    code: Some(code),
+                    kind: None,
+                });
+                let error_wire = chunk
+                    .error
+                    .as_ref()
+                    .or_else(|| {
+                        chunk
+                            .response
+                            .as_ref()
+                            .and_then(|response| response.error.as_ref())
+                    })
+                    .or(top_level_error.as_ref());
                 self.close_open_blocks(&mut events);
                 self.terminal_seen = true;
                 events.push(LanguageStreamEvent::Terminal(StreamTerminal::Failed {
-                    error: agent_failure_error(chunk.error.as_ref()),
+                    error: agent_failure_error(error_wire),
                     partial: self.partial_output(),
                 }));
             }
@@ -1724,5 +1861,414 @@ impl SseStreamDecoder for AgentStreamDecoder {
             partial: self.partial_output(),
         }));
         Ok(events)
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn test_decoder() -> AgentStreamDecoder {
+        AgentStreamDecoder::new(ModelId::new("perplexity/sonar").unwrap(), Vec::new())
+    }
+
+    #[test]
+    fn terminal_events_validate_nested_error_cancellation_status_and_top_level_error() {
+        // 1. response.completed carrying nested error must fail without emitting tool calls.
+        let mut with_error = test_decoder();
+        with_error
+            .decode(
+                &json!({
+                    "type": "response.output_text.delta",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": "partial"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let events = with_error
+            .decode(
+                &json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp-err",
+                        "status": "failed",
+                        "error": {"type": "rate_limit_error", "code": "rate_limit"},
+                        "output": [{
+                            "type": "function_call",
+                            "call_id": "call-1",
+                            "name": "lookup",
+                            "arguments": "{}"
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert!(
+            !events
+                .iter()
+                .any(|event| matches!(event, LanguageStreamEvent::ToolCall(_)))
+        );
+        let Some(StreamTerminal::Failed { error, partial }) =
+            events.last().and_then(LanguageStreamEvent::terminal)
+        else {
+            panic!("expected failed terminal: {events:?}");
+        };
+        assert_eq!(error.kind(), ErrorKind::RateLimited);
+        assert_eq!(
+            partial
+                .as_ref()
+                .and_then(PartialLanguageOutput::output_text)
+                .as_deref(),
+            Some("partial")
+        );
+
+        // 2. response.completed with cancelled status emits Cancelled terminal.
+        let mut cancelled = test_decoder();
+        let events = cancelled
+            .decode(
+                &json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp-cancel",
+                        "status": "cancelled",
+                        "incomplete_details": {"reason": "user_cancelled"},
+                        "output": null
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert!(matches!(
+            events.last().and_then(LanguageStreamEvent::terminal),
+            Some(StreamTerminal::Cancelled { reason, .. }) if reason == "user_cancelled"
+        ));
+
+        // 3. Contradictory event type vs nested status fails with ProtocolViolation.
+        for (event_type, status) in [
+            ("response.incomplete", "completed"),
+            ("response.completed", "incomplete"),
+            ("response.completed", "in_progress"),
+        ] {
+            let mut dec = test_decoder();
+            let err = dec
+                .decode(
+                    &json!({
+                        "type": event_type,
+                        "response": {
+                            "id": "resp-bad",
+                            "status": status,
+                            "output": []
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ProtocolViolation);
+        }
+
+        // 4. Top-level `"type": "error"` SSE event emits Failed terminal.
+        let mut top_error = test_decoder();
+        let events = top_error
+            .decode(
+                &json!({
+                    "type": "error",
+                    "error": {"type": "server_error", "code": "internal"}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert!(matches!(
+            events.as_slice(),
+            [LanguageStreamEvent::Terminal(StreamTerminal::Failed { error, .. })]
+                if error.kind() == ErrorKind::Unavailable
+        ));
+    }
+
+    #[test]
+    fn function_calls_require_identity_dedup_identical_and_reject_conflicts() {
+        let model = ModelId::new("perplexity/sonar").unwrap();
+
+        // Non-streaming rejects missing/empty call_id or name instead of dropping.
+        for item in [
+            json!({"type": "function_call", "name": "lookup", "arguments": "{}"}),
+            json!({"type": "function_call", "call_id": "   ", "name": "lookup", "arguments": "{}"}),
+            json!({"type": "function_call", "call_id": "c1", "arguments": "{}"}),
+            json!({"type": "function_call", "call_id": "c1", "name": "", "arguments": "{}"}),
+        ] {
+            let body = serde_json::to_vec(&json!({
+                "id": "resp-1",
+                "status": "completed",
+                "output": [item]
+            }))
+            .unwrap();
+            let err = decode_agent_response(&body, &model, Vec::new()).unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ProtocolViolation);
+        }
+
+        // Streaming deduplicates identical function_call across output_item.done and response.completed.
+        let mut ok_dec = test_decoder();
+        let done_events = ok_dec
+            .decode(
+                &json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "type": "function_call",
+                        "call_id": "call-1",
+                        "name": "lookup",
+                        "arguments": "{\"a\":1,\"b\":2}"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(
+            done_events
+                .iter()
+                .filter(|event| matches!(event, LanguageStreamEvent::ToolCall(_)))
+                .count(),
+            1
+        );
+        let terminal_events = ok_dec
+            .decode(
+                &json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp-dup-ok",
+                        "status": "completed",
+                        "output": [{
+                            "type": "function_call",
+                            "call_id": "call-1",
+                            "name": "lookup",
+                            "arguments": "{\"b\": 2, \"a\": 1}"
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(
+            terminal_events
+                .iter()
+                .filter(|event| matches!(event, LanguageStreamEvent::ToolCall(_)))
+                .count(),
+            0
+        );
+        let Some(StreamTerminal::Completed { response }) = terminal_events
+            .last()
+            .and_then(LanguageStreamEvent::terminal)
+        else {
+            panic!("expected completed terminal");
+        };
+        assert_eq!(response.tool_calls().count(), 1);
+
+        // Streaming rejects conflicting name or arguments for the same call_id.
+        for conflicting in [
+            json!({"type": "function_call", "call_id": "call-1", "name": "other", "arguments": "{\"a\":1}"}),
+            json!({"type": "function_call", "call_id": "call-1", "name": "lookup", "arguments": "{\"a\":2}"}),
+        ] {
+            let mut dec = test_decoder();
+            dec.decode(
+                &json!({
+                    "type": "response.output_item.done",
+                    "output_index": 0,
+                    "item": {
+                        "type": "function_call",
+                        "call_id": "call-1",
+                        "name": "lookup",
+                        "arguments": "{\"a\":1}"
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+            let err = dec
+                .decode(
+                    &json!({
+                        "type": "response.completed",
+                        "response": {
+                            "id": "resp-conflict",
+                            "status": "completed",
+                            "output": [conflicting]
+                        }
+                    })
+                    .to_string(),
+                )
+                .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::ProtocolViolation);
+            assert!(err.message().contains("conflicting function call"));
+        }
+    }
+
+    #[test]
+    fn output_index_slot_reconciles_later_item_id_and_rejects_conflicting_terminal_text() {
+        // Delta omits item_id; output_item.done & response.completed include item.id at the same output_index.
+        let mut dec = test_decoder();
+        dec.decode(
+            &json!({
+                "type": "response.output_text.delta",
+                "output_index": 0,
+                "content_index": 0,
+                "delta": "Hello "
+            })
+            .to_string(),
+        )
+        .unwrap();
+        dec.decode(
+            &json!({
+                "type": "response.output_item.done",
+                "output_index": 0,
+                "item": {
+                    "type": "message",
+                    "id": "msg_late_id",
+                    "content": [{"type": "output_text", "text": "Hello world"}]
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+        let events = dec
+            .decode(
+                &json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp-reconcile",
+                        "status": "completed",
+                        "output": [{
+                            "type": "message",
+                            "id": "msg_late_id",
+                            "content": [{"type": "output_text", "text": "Hello world"}]
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let Some(StreamTerminal::Completed { response }) =
+            events.last().and_then(LanguageStreamEvent::terminal)
+        else {
+            panic!("expected completed terminal");
+        };
+        assert_eq!(response.output_text().as_deref(), Some("Hello world"));
+
+        // Conflicting terminal text fails with ProtocolViolation (both before and after TextEnd).
+        let mut conflict_open = test_decoder();
+        conflict_open
+            .decode(
+                &json!({
+                    "type": "response.output_text.delta",
+                    "item_id": "msg_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": "Hello"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let err = conflict_open
+            .decode(
+                &json!({
+                    "type": "response.output_text.done",
+                    "item_id": "msg_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "text": "Goodbye"
+                })
+                .to_string(),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ProtocolViolation);
+        assert!(err.message().contains("terminal text conflicted"));
+
+        let mut conflict_closed = test_decoder();
+        conflict_closed
+            .decode(
+                &json!({
+                    "type": "response.output_text.delta",
+                    "item_id": "msg_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "delta": "Hello"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        conflict_closed
+            .decode(
+                &json!({
+                    "type": "response.output_text.done",
+                    "item_id": "msg_1",
+                    "output_index": 0,
+                    "content_index": 0,
+                    "text": "Hello"
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let err = conflict_closed
+            .decode(
+                &json!({
+                    "type": "response.completed",
+                    "response": {
+                        "id": "resp-closed-conflict",
+                        "status": "completed",
+                        "output": [{
+                            "type": "message",
+                            "id": "msg_1",
+                            "content": [{"type": "output_text", "text": "Hello mutated"}]
+                        }]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap_err();
+        assert_eq!(err.kind(), ErrorKind::ProtocolViolation);
+        assert!(err.message().contains("terminal text conflicted"));
+    }
+
+    #[test]
+    fn tolerates_null_output_and_null_incomplete_reason() {
+        let model = ModelId::new("perplexity/sonar").unwrap();
+        let body = serde_json::to_vec(&json!({
+            "id": "resp-nulls",
+            "status": "incomplete",
+            "incomplete_details": {"reason": null},
+            "output": null
+        }))
+        .unwrap();
+        let response = decode_agent_response(&body, &model, Vec::new()).unwrap();
+        assert_eq!(
+            response.termination(),
+            &LanguageTermination::Incomplete(LanguageIncompleteReason::Other(
+                "incomplete".to_owned()
+            ))
+        );
+
+        let mut dec = test_decoder();
+        let events = dec
+            .decode(
+                &json!({
+                    "type": "response.incomplete",
+                    "response": {
+                        "id": "resp-null-stream",
+                        "status": "incomplete",
+                        "incomplete_details": {},
+                        "output": null
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert!(matches!(
+            events.last().and_then(LanguageStreamEvent::terminal),
+            Some(StreamTerminal::Completed { response })
+                if response.termination()
+                    == &LanguageTermination::Incomplete(LanguageIncompleteReason::Other(
+                        "incomplete".to_owned()
+                    ))
+        ));
     }
 }

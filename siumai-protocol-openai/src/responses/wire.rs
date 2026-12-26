@@ -17,7 +17,7 @@ pub struct ResponseWire {
     pub created_at: Option<i64>,
     pub model: String,
     pub status: ResponseStatus,
-    #[serde(default)]
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub output: Vec<OutputItem>,
     #[serde(default)]
     pub usage: Option<ResponseUsageWire>,
@@ -657,6 +657,7 @@ pub struct FunctionCallItemWire {
     pub id: Option<String>,
     pub call_id: String,
     pub name: String,
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub arguments: String,
     #[serde(default)]
     pub namespace: Option<String>,

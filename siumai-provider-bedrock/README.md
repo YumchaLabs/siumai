@@ -178,11 +178,11 @@ varies by model and region.
 [Authentication], [SigV4], [regional endpoints], [EventStream], and [model cards] document
 cross-cutting wire and model behavior.
 
-The offline structured-output repair fixture exercises Bedrock with `siumai-runtime` in an
-independent test package. Run it from the workspace root with the configured Cargo target directory.
+The offline structured-output repair fixture exercises Bedrock with `siumai-runtime` through the
+`siumai` facade test target. Run it from the workspace root:
 
 ```sh
-cargo test --manifest-path siumai-provider-bedrock/tests/structured-repair/Cargo.toml --test structured_repair
+cargo nextest run -p siumai --no-default-features --features aws-bedrock,runtime,json-schema --test bedrock_structured_repair
 ```
 
 [Rerank]: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_agent-runtime_Rerank.html

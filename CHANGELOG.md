@@ -4,6 +4,19 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+### Breaking Changes
+
+- *(openai/mistral)* Removed the dead `MistralOptions::{document_image_limit, document_page_limit}` fields (which previously failed validation unconditionally) and the redundant `experimental::skills::OpenAiSkillsProviderExt` trait (call inherent `OpenAiProvider::skills()` directly).
+
+### Added
+
+- *(openai-protocol/compat)* Added `ChatCompletionsStreamIdentityPolicy` (`Strict` and `PreserveFirst`) along with `ChatCompletionsDialect::{with_stream_identity_policy, stream_identity_policy, with_allow_done_without_finish_reason, allows_done_without_finish_reason}`, re-exported through `siumai-compat-core`, `siumai-providers-compat`, and `siumai::providers::openai_compatible`; `ChatCompletionsDialect::generic()` remains strict, while `ChatCompletionsDialect::openai_compatible()` now defaults to `PreserveFirst` (keeping the first established stream `id`/`model` and recording a deduplicated sanitized `Warning::provider` notice instead of aborting) and permits `[DONE]` termination without a prior `finish_reason`.
+
+### Fixed
+
+- *(openai-protocol)* Hardened Chat Completions and Responses stream decoders for third-party relays and malformed tool deltas: ignored empty/whitespace SSE keepalive frames, accepted `null` choice indices and Responses `output`/`arguments` fields, filtered empty `tool_calls[].type` strings, reconciled duplicate or upgraded `finish_reason` chunks without downgrading `ToolCalls` to `Stop`, tolerated `service_tier`/`system_fingerprint` drift in Chat Completions and `response.model` drift across Responses lifecycle events (keeping `response.id` strict), rejected ambiguous parallel tool deltas omitting `index`/`id`/`name` and duplicate non-empty tool call IDs across distinct indices, and replaced quadratic streaming `logprobs`/`audio` size checks with bounded incremental byte accounting.
+- *(anthropic/gemini/cohere/compat)* Hardened streaming decoders across non-OpenAI protocols: ignored empty SSE keepalive frames across Anthropic Messages, Gemini Generate Content/Interactions, and Cohere; accepted `null` Anthropic `usage`/`thinking.signature` fields and a single trailing `[DONE]` sentinel after `message_stop` on Anthropic-compatible gateways (including across chunk boundaries); ignored `"error": null` in Gemini Generate Content streams, merged partial streamed `usageMetadata` fields incrementally, preserved the first established `responseId`/`modelVersion` and separated observed vs. requested model provenance in Gemini Interactions, and tolerated `[DONE]` only after a Gemini `finishReason` or `promptFeedback` block; enforced Perplexity `/v1/agent` terminal error/status validation, `output_index` text reconciliation, and strict streaming/non-streaming tool call conflict checks; and preserved Cohere's first stream `id` while validating `tool-call-delta` fields.
+
 ## [0.13.0](https://github.com/YumchaLabs/siumai/compare/v0.12.6...v0.13.0) - 2026-12-25
 
 > Migration guide: [docs/migration/v0.13.md](https://github.com/YumchaLabs/siumai/blob/v0.13.0/docs/migration/v0.13.md)

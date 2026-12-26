@@ -13,8 +13,8 @@ use siumai_transport::EndpointConfig;
 
 pub use siumai_protocol_openai::chat_completions::{
     ChatCompletionsAudioInput, ChatCompletionsDialect, ChatCompletionsStreamEndPolicy,
-    ContentThinkingMode, DialectError, MaxOutputTokensField, ReasoningTokenAccounting,
-    WireFieldName,
+    ChatCompletionsStreamIdentityPolicy, ContentThinkingMode, DialectError, MaxOutputTokensField,
+    ReasoningTokenAccounting, WireFieldName,
 };
 
 pub use configured::{

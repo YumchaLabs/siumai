@@ -45,5 +45,5 @@ default = []
 vertex = []
 
 [dev-dependencies]
-regex = "1"
+regex.workspace = true
 wiremock.workspace = true

@@ -135,6 +135,17 @@ assistant reasoning as `reasoning_content`), with provider-specific defaults whe
 - **Cerebras**: sends `MaxOutputTokensField::MaxCompletionTokens` and replays reasoning in `reasoning`.
 - **DeepInfra**: configures `ReasoningTokenAccounting::ExcludedFromCompletion`.
 
+For streaming resilience across third-party gateways and relays,
+`ChatCompletionsDialect::openai_compatible()` enables
+`ChatCompletionsStreamIdentityPolicy::PreserveFirst` (preserving the first established `id` and
+`model` while recording a deduplicated sanitized `Warning` instead of aborting the stream),
+tolerates `service_tier` / `system_fingerprint` drift, empty keepalive frames, missing
+single-choice `index`, empty tool-call continuation `type`, clean EOF after a `finish_reason`
+(`ChatCompletionsStreamEndPolicy::DoneOrCleanEofAfterFinishReason`), and `[DONE]` fallback when
+`finish_reason` was omitted (`with_allow_done_without_finish_reason(true)`). In contrast,
+`ChatCompletionsDialect::generic()` keeps official OpenAI baseline strictness
+(`ChatCompletionsStreamIdentityPolicy::Strict`, `DoneSentinel`, and mandatory `finish_reason`).
+
 Both the generic `OpenAiCompatibleProviderBuilder` / `OpenAiCompatibleProfile` and **all 13 preset
 builders** expose `.with_endpoint(...)` (accepting `EndpointConfig`, or `AzureEndpoint` on Azure)
 and `.with_chat_dialect(ChatCompletionsDialect)` so callers can tune wire quirks without dropping

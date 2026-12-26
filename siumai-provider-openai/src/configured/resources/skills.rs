@@ -11,7 +11,7 @@ use siumai_protocol_openai::experimental::skills::{
 use siumai_protocol_openai::resources::{OpenAiCursorPage, OpenAiListOrder};
 use siumai_transport::{MultipartBody, MultipartPart, ReplaySafety, RequestBody};
 
-use super::super::provider::{OpenAiProvider, OpenAiRuntime};
+use super::super::provider::OpenAiRuntime;
 use super::common::{
     OpenAiBinaryContent, OpenAiNativeRuntime, invalid_input, json_body, target, target_with_query,
     target_with_segments, target_with_segments_and_query, validate_bounded_text,
@@ -161,20 +161,6 @@ impl OpenAiSkillListOptions {
 #[derive(Clone)]
 pub struct OpenAiSkills {
     runtime: OpenAiNativeRuntime,
-}
-
-/// Experimental Skills lifecycle access for [`OpenAiProvider`].
-///
-/// Import this trait from `siumai_provider_openai::experimental::skills` to opt into the
-/// unstable provider-native resource contract without widening the stable provider surface.
-pub trait OpenAiSkillsProviderExt {
-    fn skills(&self) -> OpenAiSkills;
-}
-
-impl OpenAiSkillsProviderExt for OpenAiProvider {
-    fn skills(&self) -> OpenAiSkills {
-        OpenAiProvider::skills(self)
-    }
 }
 
 impl OpenAiSkills {

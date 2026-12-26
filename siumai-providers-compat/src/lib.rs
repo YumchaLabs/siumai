@@ -41,11 +41,13 @@ pub use internal::video::wait_for_video;
 
 #[cfg(feature = "openai-compatible")]
 pub use openai_compatible::{
-    BearerCredential, ContentThinkingMode, CredentialRequest, CredentialSourceError,
-    DynamicCredentialSource, OpenAiCompatibleApiMode, OpenAiCompatibleConfigError,
-    OpenAiCompatibleCredential, OpenAiCompatibleEmbeddingModel, OpenAiCompatibleImageModel,
-    OpenAiCompatibleLanguageModel, OpenAiCompatibleProfile, OpenAiCompatibleProvider,
-    OpenAiCompatibleProviderBuilder, ReasoningTokenAccounting, ResponsesWireDialect, extension,
+    BearerCredential, ChatCompletionsDialect, ChatCompletionsStreamEndPolicy,
+    ChatCompletionsStreamIdentityPolicy, ContentThinkingMode, CredentialRequest,
+    CredentialSourceError, DynamicCredentialSource, OpenAiCompatibleApiMode,
+    OpenAiCompatibleConfigError, OpenAiCompatibleCredential, OpenAiCompatibleEmbeddingModel,
+    OpenAiCompatibleImageModel, OpenAiCompatibleLanguageModel, OpenAiCompatibleProfile,
+    OpenAiCompatibleProvider, OpenAiCompatibleProviderBuilder, ReasoningTokenAccounting,
+    ResponsesWireDialect, extension,
 };
 #[cfg(feature = "openai-compatible")]
 pub use siumai_compat_core::openai_compatible;

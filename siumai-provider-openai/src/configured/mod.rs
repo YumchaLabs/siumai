@@ -237,7 +237,7 @@ pub mod experimental {
     pub mod skills {
         pub use crate::configured::resources::skills::{
             OpenAiSkillFile, OpenAiSkillListOptions, OpenAiSkillUpload, OpenAiSkillVersionUpload,
-            OpenAiSkills, OpenAiSkillsProviderExt,
+            OpenAiSkills,
         };
         pub use siumai_protocol_openai::experimental::skills::{
             OpenAiDeletedSkill, OpenAiDeletedSkillVersion, OpenAiSkill, OpenAiSkillUpdateRequest,

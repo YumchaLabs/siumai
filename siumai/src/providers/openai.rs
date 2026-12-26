@@ -259,7 +259,7 @@ pub mod experimental {
         pub use siumai_provider_openai::experimental::skills::{
             OpenAiDeletedSkill, OpenAiDeletedSkillVersion, OpenAiSkill, OpenAiSkillFile,
             OpenAiSkillListOptions, OpenAiSkillUpdateRequest, OpenAiSkillUpload,
-            OpenAiSkillVersion, OpenAiSkillVersionUpload, OpenAiSkills, OpenAiSkillsProviderExt,
+            OpenAiSkillVersion, OpenAiSkillVersionUpload, OpenAiSkills,
         };
     }
 

@@ -4438,3 +4438,187 @@ fn open_responses_parity_preserves_metadata_usage_extra_phase_and_system_message
         Some(ResponsesMessagePhase::commentary())
     );
 }
+
+#[test]
+fn responses_stream_tolerates_keepalives_model_drift_and_nullable_output_or_arguments() {
+    let mut decoder = ResponsesStreamDecoder::new(scope(), model());
+    assert!(decoder.decode("").unwrap().is_empty());
+    assert!(decoder.decode("   \t ").unwrap().is_empty());
+
+    let mut created = progress_response("in_progress");
+    created["model"] = json!("gpt-5.6");
+    created["output"] = Value::Null;
+    let started = decoder
+        .decode(
+            &json!({
+                "type": "response.created",
+                "sequence_number": 0,
+                "response": created
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert!(matches!(
+        started.as_slice(),
+        [LanguageStreamEvent::Started {
+            id: Some(id),
+            model: Some(model)
+        }] if id == "resp_stream" && model.as_str() == "gpt-5.6"
+    ));
+
+    assert!(decoder.decode(" ").unwrap().is_empty());
+
+    // Function call item on output_item.added with null arguments should decode as empty string.
+    let added = decoder
+        .decode(
+            &json!({
+                "type": "response.output_item.added",
+                "sequence_number": 1,
+                "output_index": 0,
+                "item": {
+                    "id": "fc_null_args",
+                    "type": "function_call",
+                    "status": "in_progress",
+                    "call_id": "call_null_args",
+                    "name": "lookup",
+                    "arguments": null
+                }
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert!(matches!(
+        added.as_slice(),
+        [LanguageStreamEvent::ToolInputStart { id, name, .. }]
+            if id == "call_null_args" && name == "lookup"
+    ));
+    decoder
+        .decode(
+            &json!({
+                "type": "response.function_call_arguments.delta",
+                "sequence_number": 2,
+                "item_id": "fc_null_args",
+                "output_index": 0,
+                "delta": "{\"q\":\"tea\"}"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    decoder
+        .decode(
+            &json!({
+                "type": "response.function_call_arguments.done",
+                "sequence_number": 3,
+                "item_id": "fc_null_args",
+                "output_index": 0,
+                "arguments": "{\"q\":\"tea\"}"
+            })
+            .to_string(),
+        )
+        .unwrap();
+    let done_item = json!({
+        "id": "fc_null_args",
+        "type": "function_call",
+        "status": "completed",
+        "call_id": "call_null_args",
+        "name": "lookup",
+        "arguments": "{\"q\":\"tea\"}"
+    });
+    decoder
+        .decode(
+            &json!({
+                "type": "response.output_item.done",
+                "sequence_number": 4,
+                "output_index": 0,
+                "item": done_item
+            })
+            .to_string(),
+        )
+        .unwrap();
+
+    // Terminal response carries a different model snapshot string (relay/snapshot drift).
+    let mut completed = progress_response("completed");
+    completed["model"] = json!("gpt-5.6-2026-06-01");
+    completed["output"] = json!([done_item]);
+    let terminal = decoder
+        .decode(
+            &json!({
+                "type": "response.completed",
+                "sequence_number": 5,
+                "response": completed
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert!(matches!(
+        terminal.last(),
+        Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }))
+            if response.id() == Some("resp_stream")
+                && response.content().iter().any(|part| matches!(
+                    part,
+                    ContentPart::ToolCall(call)
+                        if call.id() == "call_null_args"
+                            && call.arguments() == &json!({"q": "tea"})
+                ))
+    ));
+    assert!(decoder.decode("").is_err());
+
+    // Empty model on created is allowed and populated on completed; response_id mismatch still fails.
+    let mut empty_model = ResponsesStreamDecoder::new(scope(), model());
+    let mut created_empty = progress_response("in_progress");
+    created_empty["model"] = json!("");
+    let started = empty_model
+        .decode(
+            &json!({
+                "type": "response.created",
+                "sequence_number": 0,
+                "response": created_empty
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert!(matches!(
+        started.as_slice(),
+        [LanguageStreamEvent::Started {
+            id: Some(id),
+            model: None
+        }] if id == "resp_stream"
+    ));
+    let mut drifted_id = progress_response("completed");
+    drifted_id["id"] = json!("resp_other");
+    drifted_id["output"] = Value::Null;
+    assert_eq!(
+        empty_model
+            .decode(
+                &json!({
+                    "type": "response.completed",
+                    "sequence_number": 1,
+                    "response": drifted_id
+                })
+                .to_string(),
+            )
+            .unwrap_err()
+            .kind(),
+        ErrorKind::Protocol
+    );
+
+    // Null output on completed response without streamed items decodes as empty output.
+    let mut null_output_decoder = ResponsesStreamDecoder::new(scope(), model());
+    let mut completed_null = progress_response("completed");
+    completed_null["output"] = Value::Null;
+    let events = null_output_decoder
+        .decode(
+            &json!({
+                "type": "response.completed",
+                "sequence_number": 0,
+                "response": completed_null
+            })
+            .to_string(),
+        )
+        .unwrap();
+    assert!(matches!(
+        events.last(),
+        Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }))
+            if response.content().is_empty()
+    ));
+}

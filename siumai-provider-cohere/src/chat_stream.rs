@@ -126,9 +126,14 @@ impl ChatStreamDecoder {
     }
 
     fn decode_event(&mut self, frame: &SseEvent) -> Result<Vec<Event>, Error> {
-        let wire: Value = decode_json(frame.data().as_bytes(), "invalid Cohere Chat SSE data")?;
+        let data = frame.data().trim();
+        if data.is_empty() {
+            return Ok(Vec::new());
+        }
+        let wire: Value = decode_json(data.as_bytes(), "invalid Cohere Chat SSE data")?;
         let kind = required_string(&wire, "/type")?;
-        if frame.event_type() != "message" && frame.event_type() != kind {
+        let event_type = frame.event_type().trim();
+        if !event_type.is_empty() && event_type != "message" && event_type != kind {
             return Err(protocol(
                 "Cohere Chat SSE event name disagrees with its data type",
             ));
@@ -148,7 +153,12 @@ impl ChatStreamDecoder {
                 return Err(protocol("Cohere Chat SSE started a non-assistant message"));
             }
             self.started = true;
-            self.id = wire.get("id").and_then(Value::as_str).map(str::to_owned);
+            self.id = wire
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+                .map(str::to_owned);
             return Ok(vec![Event::Started {
                 id: self.id.clone(),
                 model: Some(self.model.clone()),
@@ -298,6 +308,27 @@ impl ChatStreamDecoder {
     fn delta_tool(&mut self, index: Option<usize>, wire: &Value) -> Result<Vec<Event>, Error> {
         let index = self.active_tools.resolve(index)?;
         let call = &mut active_block(&mut self.tools, index)?.value;
+        if let Some(id) = optional_identity_str(wire, "/delta/message/tool_calls/id")?
+            && id != call.id
+        {
+            return Err(protocol(
+                "Cohere Chat SSE tool-call-delta conflicted with its established tool call ID",
+            ));
+        }
+        if let Some(kind) = optional_identity_str(wire, "/delta/message/tool_calls/type")?
+            && kind != "function"
+        {
+            return Err(protocol(
+                "Cohere Chat SSE tool-call-delta carried an unsupported tool call type",
+            ));
+        }
+        if let Some(name) = optional_identity_str(wire, "/delta/message/tool_calls/function/name")?
+            && name != call.function.name
+        {
+            return Err(protocol(
+                "Cohere Chat SSE tool-call-delta conflicted with its established tool name",
+            ));
+        }
         let delta = required_string(wire, "/delta/message/tool_calls/function/arguments")?;
         let arguments = call.function.arguments.get_or_insert_with(String::new);
         check_arguments_len(arguments.len().saturating_add(delta.len()))?;
@@ -357,10 +388,13 @@ impl ChatStreamDecoder {
     }
 
     fn end_message(&mut self, wire: &Value) -> Result<Vec<Event>, Error> {
-        if let Some(id) = wire.get("id").and_then(Value::as_str) {
-            if self.id.as_deref().is_some_and(|start| start != id) {
-                return Err(protocol("Cohere Chat SSE changed its response ID"));
-            }
+        if self.id.is_none()
+            && let Some(id) = wire
+                .get("id")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|id| !id.is_empty())
+        {
             self.id = Some(id.to_owned());
         }
         let usage = decode_usage(wire.pointer("/delta/usage"));
@@ -530,6 +564,16 @@ fn required_string<'a>(wire: &'a Value, pointer: &str) -> Result<&'a str, Error>
         .ok_or_else(|| protocol("Cohere Chat SSE returned a non-string field"))
 }
 
+fn optional_identity_str<'a>(wire: &'a Value, pointer: &str) -> Result<Option<&'a str>, Error> {
+    match wire.pointer(pointer) {
+        None | Some(Value::Null) => Ok(None),
+        Some(Value::String(value)) => Ok((!value.is_empty()).then_some(value.as_str())),
+        Some(_) => Err(protocol(
+            "Cohere Chat SSE returned a non-string tool identity field",
+        )),
+    }
+}
+
 fn decode_value<T: DeserializeOwned>(value: &Value) -> Result<T, Error> {
     T::deserialize(value).map_err(|source| {
         protocol("Cohere Chat SSE returned an invalid event payload").with_source(source)
@@ -590,5 +634,113 @@ mod tests {
             matches!(events.as_slice(), [Event::Terminal(StreamTerminal::Completed { response })]
             if response.content().len() == 32 && response.output_text().as_deref() == Some("aaaaaaaaaaaaaaaaaaaaaaaaaaaaaaaa"))
         );
+    }
+
+    #[test]
+    fn tolerates_empty_keepalives_trimmed_event_names_and_response_id_drift() {
+        let mut framing = SseDecoder::new(&TransportLimits::default());
+        let mut decoder =
+            ChatStreamDecoder::new(ModelId::new("future-command").unwrap(), Default::default());
+        let raw = concat!(
+            "data: \n\n",
+            "data:   \t  \n\n",
+            "event:  message-start \ndata: {\"type\":\"message-start\",\"id\":\"resp-first\"}\n\n",
+            "event: content-start \ndata: {\"type\":\"content-start\",\"index\":0,\"delta\":{\"message\":{\"content\":{\"type\":\"text\"}}}}\n\n",
+            "event: content-delta \ndata: {\"type\":\"content-delta\",\"index\":0,\"delta\":{\"message\":{\"content\":{\"text\":\"ok\"}}}}\n\n",
+            "event: content-end \ndata: {\"type\":\"content-end\",\"index\":0}\n\n",
+            "event: message-end \ndata: {\"type\":\"message-end\",\"id\":\"resp-drifted\",\"delta\":{\"finish_reason\":\"COMPLETE\"}}\n\n",
+        );
+        let frames = framing.push(raw.as_bytes()).unwrap();
+        let mut events = Vec::new();
+        for frame in &frames {
+            events.extend(decoder.decode(frame).unwrap());
+        }
+        let Some(Event::Terminal(StreamTerminal::Completed { response })) = events.last() else {
+            panic!("expected completed terminal: {events:?}");
+        };
+        assert_eq!(response.id(), Some("resp-first"));
+        assert_eq!(response.output_text().as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn tool_call_delta_accepts_matching_or_empty_identity_and_rejects_conflicts() {
+        let mut framing = SseDecoder::new(&TransportLimits::default());
+        let decode_one =
+            |framing: &mut SseDecoder, decoder: &mut ChatStreamDecoder, event: Value| {
+                let frames = framing
+                    .push(format!("data: {event}\n\n").as_bytes())
+                    .unwrap();
+                decoder.decode(&frames[0])
+            };
+
+        // Matching and empty optional identity fields succeed.
+        let mut ok_decoder =
+            ChatStreamDecoder::new(ModelId::new("future-command").unwrap(), Default::default());
+        decode_one(
+            &mut framing,
+            &mut ok_decoder,
+            json!({"type":"message-start"}),
+        )
+        .unwrap();
+        decode_one(
+            &mut framing,
+            &mut ok_decoder,
+            json!({"type":"tool-call-start","index":0,"delta":{"message":{"tool_calls":{
+                "id":"call-1","type":"function","function":{"name":"lookup","arguments":"{"}
+            }}}}),
+        )
+        .unwrap();
+        decode_one(
+            &mut framing,
+            &mut ok_decoder,
+            json!({"type":"tool-call-delta","index":0,"delta":{"message":{"tool_calls":{
+                "id":"call-1","type":"function","function":{"name":"lookup","arguments":"\"k\":"}
+            }}}}),
+        )
+        .unwrap();
+        decode_one(
+            &mut framing,
+            &mut ok_decoder,
+            json!({"type":"tool-call-delta","index":0,"delta":{"message":{"tool_calls":{
+                "id":"","type":"","function":{"name":"","arguments":"1}"}
+            }}}}),
+        )
+        .unwrap();
+        let ended = decode_one(
+            &mut framing,
+            &mut ok_decoder,
+            json!({"type":"tool-call-end","index":0}),
+        )
+        .unwrap();
+        assert!(matches!(
+            ended.as_slice(),
+            [Event::ToolCall(call)] if call.id() == "call-1" && call.name() == "lookup" && call.arguments() == &json!({"k": 1})
+        ));
+
+        // Conflicting id, unsupported type, or conflicting function name fail.
+        for bad_tool_calls in [
+            json!({"id":"call-2","function":{"arguments":"}"}}),
+            json!({"type":"code","function":{"arguments":"}"}}),
+            json!({"function":{"name":"other","arguments":"}"}}),
+        ] {
+            let mut decoder =
+                ChatStreamDecoder::new(ModelId::new("future-command").unwrap(), Default::default());
+            decode_one(&mut framing, &mut decoder, json!({"type":"message-start"})).unwrap();
+            decode_one(
+                &mut framing,
+                &mut decoder,
+                json!({"type":"tool-call-start","index":0,"delta":{"message":{"tool_calls":{
+                    "id":"call-1","type":"function","function":{"name":"lookup","arguments":"{"}
+                }}}}),
+            )
+            .unwrap();
+            let err = decode_one(
+                &mut framing,
+                &mut decoder,
+                json!({"type":"tool-call-delta","index":0,"delta":{"message":{"tool_calls":bad_tool_calls}}}),
+            )
+            .unwrap_err();
+            assert_eq!(err.kind(), ErrorKind::Protocol);
+        }
     }
 }

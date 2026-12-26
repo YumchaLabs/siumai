@@ -7,10 +7,10 @@
 
 pub use siumai_providers_compat::openai_compatible::{
     BearerCredential, ChatCompletionsAudioInput, ChatCompletionsDialect,
-    ChatCompletionsStreamEndPolicy, ContentThinkingMode, CredentialRequest, CredentialSourceError,
-    DialectError, DynamicCredentialSource, MaxOutputTokensField, OpenAiCompatibleApiMode,
-    OpenAiCompatibleConfigError, OpenAiCompatibleCredential, OpenAiCompatibleEmbeddingModel,
-    OpenAiCompatibleImageModel, OpenAiCompatibleLanguageModel, OpenAiCompatibleProfile,
-    OpenAiCompatibleProvider, OpenAiCompatibleProviderBuilder, ReasoningTokenAccounting,
-    ResponsesWireDialect, WireFieldName,
+    ChatCompletionsStreamEndPolicy, ChatCompletionsStreamIdentityPolicy, ContentThinkingMode,
+    CredentialRequest, CredentialSourceError, DialectError, DynamicCredentialSource,
+    MaxOutputTokensField, OpenAiCompatibleApiMode, OpenAiCompatibleConfigError,
+    OpenAiCompatibleCredential, OpenAiCompatibleEmbeddingModel, OpenAiCompatibleImageModel,
+    OpenAiCompatibleLanguageModel, OpenAiCompatibleProfile, OpenAiCompatibleProvider,
+    OpenAiCompatibleProviderBuilder, ReasoningTokenAccounting, ResponsesWireDialect, WireFieldName,
 };

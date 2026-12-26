@@ -34,7 +34,8 @@ pub struct InteractionsStreamDecoder {
     lifecycle: DecoderLifecycle,
     diagnostics: ResponseDiagnostics,
     interaction_id: Option<String>,
-    response_model: Option<ModelId>,
+    observed_model: Option<ModelId>,
+    opaque_emitted_with_requested_model: bool,
     started: bool,
     open_steps: BTreeMap<usize, OpenStep>,
     finished_steps: BTreeMap<usize, Value>,
@@ -64,7 +65,8 @@ impl InteractionsStreamDecoder {
             lifecycle: DecoderLifecycle::default(),
             diagnostics: ResponseDiagnostics::default(),
             interaction_id: None,
-            response_model: None,
+            observed_model: None,
+            opaque_emitted_with_requested_model: false,
             started: false,
             open_steps: BTreeMap::new(),
             finished_steps: BTreeMap::new(),
@@ -132,12 +134,17 @@ impl InteractionsStreamDecoder {
             ));
         }
         self.ensure_interaction_id(interaction.id.as_deref())?;
-        let model = checked_model(interaction.model, &self.requested_model)?;
-        self.response_model = Some(model.clone());
+        if let Some(model) = parse_optional_model(interaction.model)? {
+            self.observed_model = Some(model);
+        }
+        let display_model = self
+            .observed_model
+            .clone()
+            .unwrap_or_else(|| self.requested_model.clone());
         self.started = true;
         Ok(vec![LanguageStreamEvent::Started {
             id: interaction.id.or(interaction_id),
-            model: Some(model),
+            model: Some(display_model),
         }])
     }
 
@@ -219,7 +226,7 @@ impl InteractionsStreamDecoder {
         })?;
         let (raw, mut events) = state.finish()?;
         let model = self
-            .response_model
+            .observed_model
             .as_ref()
             .unwrap_or(&self.requested_model)
             .clone();
@@ -237,6 +244,9 @@ impl InteractionsStreamDecoder {
                     }
                 }
                 ContentPart::ProviderOpaque(item) => {
+                    if self.observed_model.is_none() {
+                        self.opaque_emitted_with_requested_model = true;
+                    }
                     events.push(LanguageStreamEvent::ProviderOpaque(item.clone()));
                 }
                 ContentPart::Citation(citation) => {
@@ -297,22 +307,17 @@ impl InteractionsStreamDecoder {
                 "Gemini interaction terminal event contradicted its status",
             ));
         }
-        let model = checked_model(
-            interaction.model,
-            self.response_model
-                .as_ref()
-                .unwrap_or(&self.requested_model),
-        )?;
-        if self
-            .response_model
-            .as_ref()
-            .is_some_and(|existing| existing != &model)
-        {
-            return Err(Error::protocol_violation(
-                "Gemini Interactions stream changed its response model",
-            ));
+        if self.observed_model.is_none() {
+            if self.opaque_emitted_with_requested_model {
+                self.observed_model = Some(self.requested_model.clone());
+            } else if let Some(model) = parse_optional_model(interaction.model)? {
+                self.observed_model = Some(model);
+            }
         }
-        self.response_model = Some(model.clone());
+        let model = self
+            .observed_model
+            .clone()
+            .unwrap_or_else(|| self.requested_model.clone());
 
         if !self.open_steps.is_empty() {
             let error = match status {
@@ -460,7 +465,7 @@ impl InteractionsStreamDecoder {
 
     fn partial_output(&self) -> Option<PartialLanguageOutput> {
         let model = self
-            .response_model
+            .observed_model
             .as_ref()
             .unwrap_or(&self.requested_model);
         let mut content = Vec::new();
@@ -520,9 +525,13 @@ impl LanguageStreamDecoder for InteractionsStreamDecoder {
     }
 
     fn decode(&mut self, frame: &str) -> Result<Vec<LanguageStreamEvent>, Error> {
+        let trimmed = frame.trim();
+        if trimmed.is_empty() && !self.lifecycle.terminal_seen() && !self.lifecycle.finish_seen() {
+            return Ok(Vec::new());
+        }
         // Live v1/v1beta Interactions streams may follow the terminal lifecycle
         // event with a single `event: done` / `data: [DONE]` sentinel frame.
-        if frame.trim() == "[DONE]" && !self.lifecycle.finish_seen() {
+        if trimmed == "[DONE]" && !self.lifecycle.finish_seen() {
             if self.lifecycle.terminal_seen() {
                 if self.done_seen {
                     return Err(Error::protocol_violation(
@@ -535,7 +544,7 @@ impl LanguageStreamDecoder for InteractionsStreamDecoder {
             return Err(Error::unexpected_eof());
         }
         self.lifecycle.ensure_decode_allowed()?;
-        let events = self.decode_event(frame)?;
+        let events = self.decode_event(trimmed)?;
         self.lifecycle.record(&events)?;
         Ok(events)
     }
@@ -805,7 +814,7 @@ impl OpenStep {
                 if delta.is_empty() {
                     return Ok(Vec::new());
                 }
-                push_bounded(text, delta, MAX_STREAM_TEXT_BYTES, "thought summary")?;
+                push_bounded(text, delta, MAX_STREAM_TEXT_BYTES)?;
                 *summary_delta_seen = true;
                 let mut events = Vec::new();
                 if !*reasoning_started {
@@ -827,12 +836,7 @@ impl OpenStep {
                             "Gemini thought signature delta omitted its value",
                         )
                     })?;
-                push_bounded(
-                    signature,
-                    delta,
-                    MAX_STREAM_SIGNATURE_BYTES,
-                    "thought signature",
-                )?;
+                push_bounded(signature, delta, MAX_STREAM_SIGNATURE_BYTES)?;
                 Ok(Vec::new())
             }
             (
@@ -850,12 +854,7 @@ impl OpenStep {
                     .ok_or_else(|| {
                         Error::protocol_violation("Gemini arguments delta omitted its text")
                     })?;
-                push_bounded(
-                    argument_text,
-                    delta,
-                    DEFAULT_TOOL_INPUT_BYTE_LIMIT,
-                    "function arguments",
-                )?;
+                push_bounded(argument_text, delta, DEFAULT_TOOL_INPUT_BYTE_LIMIT)?;
                 *delta_seen = true;
                 Ok(vec![LanguageStreamEvent::ToolInputDelta {
                     id: id.clone(),
@@ -1010,23 +1009,20 @@ fn terminal_event(response: Result<LanguageResponse, Error>) -> StreamTerminal {
     }
 }
 
-fn checked_model(value: Option<String>, fallback: &ModelId) -> Result<ModelId, Error> {
+fn parse_optional_model(value: Option<String>) -> Result<Option<ModelId>, Error> {
     value
+        .as_deref()
+        .map(str::trim)
+        .filter(|model| !model.is_empty())
         .map(ModelId::new)
         .transpose()
         .map_err(|source| {
             Error::protocol_violation("Gemini stream returned an invalid model ID")
                 .with_source(source)
         })
-        .map(|model| model.unwrap_or_else(|| fallback.clone()))
 }
 
-fn push_bounded(
-    target: &mut String,
-    delta: &str,
-    maximum: usize,
-    _field: &'static str,
-) -> Result<(), Error> {
+fn push_bounded(target: &mut String, delta: &str, maximum: usize) -> Result<(), Error> {
     if target.len().saturating_add(delta.len()) > maximum {
         return Err(Error::new(
             ErrorKind::ResponseLimit,
@@ -1281,12 +1277,9 @@ fn merge_delta_value(
             target.append(&mut delta);
             Ok(())
         }
-        (Value::String(target), Value::String(delta)) => push_bounded(
-            target,
-            &delta,
-            MAX_STREAM_STEP_BYTES,
-            "provider-native text",
-        ),
+        (Value::String(target), Value::String(delta)) => {
+            push_bounded(target, &delta, MAX_STREAM_STEP_BYTES)
+        }
         (target, Value::String(delta)) if delta.is_empty() && !target.is_null() => Ok(()),
         (target, delta) => {
             *target = delta;
@@ -1330,7 +1323,7 @@ struct PartialInteractionWire {
 fn present_steps<'de, D: Deserializer<'de>>(
     deserializer: D,
 ) -> Result<Option<Vec<Value>>, D::Error> {
-    Vec::deserialize(deserializer).map(Some)
+    Option::deserialize(deserializer)
 }
 
 #[derive(Deserialize)]
@@ -2399,5 +2392,125 @@ mod tests {
             dec.decode("[DONE]").unwrap_err().kind(),
             ErrorKind::Protocol
         );
+    }
+
+    #[test]
+    fn created_without_model_accepts_resolved_terminal_model_and_preserves_first_model_on_drift() {
+        let mut dec = decoder();
+        let started = dec
+            .decode(r#"{"event_type":"interaction.created","interaction":{"id":"i-1"}}"#)
+            .unwrap();
+        assert!(matches!(
+            started.as_slice(),
+            [LanguageStreamEvent::Started { model: Some(model), .. }]
+                if model.as_str() == "gemini-3.6-flash"
+        ));
+        dec.decode(
+            r#"{"event_type":"step.start","index":0,"step":{"type":"model_output","content":[{"type":"text","text":"hello"}]}}"#,
+        )
+        .unwrap();
+        dec.decode(r#"{"event_type":"step.stop","index":0}"#)
+            .unwrap();
+        let terminal = dec
+            .decode(
+                r#"{"event_type":"interaction.completed","interaction":{"id":"i-1","model":"gemini-3.6-flash-001","status":"completed"}}"#,
+            )
+            .unwrap();
+        let [LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })] =
+            terminal.as_slice()
+        else {
+            panic!("expected completed terminal: {terminal:?}");
+        };
+        assert_eq!(
+            response.model().map(ModelId::as_str),
+            Some("gemini-3.6-flash-001")
+        );
+        assert_eq!(response.output_text().as_deref(), Some("hello"));
+
+        // If an opaque item was already emitted bound to the requested model fallback,
+        // keep terminal provenance aligned with the emitted opaque item without failing.
+        let mut opaque_dec = decoder();
+        opaque_dec
+            .decode(r#"{"event_type":"interaction.created","interaction":{"id":"i-2"}}"#)
+            .unwrap();
+        opaque_dec
+            .decode(
+                r#"{"event_type":"step.start","index":0,"step":{"type":"thought","signature":"sig"}}"#,
+            )
+            .unwrap();
+        let stopped = opaque_dec
+            .decode(r#"{"event_type":"step.stop","index":0}"#)
+            .unwrap();
+        let emitted_opaque = stopped
+            .iter()
+            .find_map(|event| match event {
+                LanguageStreamEvent::ProviderOpaque(item) => Some(item.clone()),
+                _ => None,
+            })
+            .expect("emitted opaque thought");
+        let terminal = opaque_dec
+            .decode(
+                r#"{"event_type":"interaction.completed","interaction":{"id":"i-2","model":"gemini-3.6-flash-001","status":"completed"}}"#,
+            )
+            .unwrap();
+        let [LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })] =
+            terminal.as_slice()
+        else {
+            panic!("expected completed terminal: {terminal:?}");
+        };
+        assert_eq!(response.model(), Some(emitted_opaque.provenance().model()));
+        assert!(response.content().iter().any(|part| matches!(
+            part,
+            ContentPart::ProviderOpaque(item) if item.provenance() == emitted_opaque.provenance()
+        )));
+
+        // If two lifecycle events declare different non-empty models, preserve the first.
+        let mut drift = decoder();
+        drift
+            .decode(
+                r#"{"event_type":"interaction.created","interaction":{"id":"i-3","model":"gemini-3.5-flash"}}"#,
+            )
+            .unwrap();
+        let terminal = drift
+            .decode(
+                r#"{"event_type":"interaction.completed","interaction":{"id":"i-3","model":"gemini-3.6-flash-001","status":"completed"}}"#,
+            )
+            .unwrap();
+        let [LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })] =
+            terminal.as_slice()
+        else {
+            panic!("expected completed terminal: {terminal:?}");
+        };
+        assert_eq!(
+            response.model().map(ModelId::as_str),
+            Some("gemini-3.5-flash")
+        );
+    }
+
+    #[test]
+    fn tolerates_null_outputs_and_empty_keepalive_frames_before_terminal() {
+        let mut dec = decoder();
+        assert!(dec.decode("").unwrap().is_empty());
+        assert!(dec.decode("   \t\n").unwrap().is_empty());
+        dec.decode(r#"{"event_type":"interaction.created","interaction":{"id":"i-null"}}"#)
+            .unwrap();
+        assert!(dec.decode(" ").unwrap().is_empty());
+        dec.decode(
+            r#"{"event_type":"step.start","index":0,"step":{"type":"model_output","content":[{"type":"text","text":"ok"}]}}"#,
+        )
+        .unwrap();
+        dec.decode(r#"{"event_type":"step.stop","index":0}"#)
+            .unwrap();
+        let terminal = dec
+            .decode(
+                r#"{"event_type":"interaction.completed","interaction":{"id":"i-null","status":"completed","outputs":null}}"#,
+            )
+            .unwrap();
+        assert!(matches!(
+            terminal.as_slice(),
+            [LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })]
+                if response.output_text().as_deref() == Some("ok")
+        ));
+        assert_eq!(dec.decode("   ").unwrap_err().kind(), ErrorKind::Protocol);
     }
 }

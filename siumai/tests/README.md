@@ -3,8 +3,10 @@
 The maintained `siumai` facade test targets are declared explicitly in `siumai/Cargo.toml` because
 the crate sets `autotests = false`:
 
-- `facade_v2_contract.rs` covers the typed `Siumai::builder()` journey, family calls, Registry
+- `facade_contract.rs` covers the typed `Siumai::builder()` journey, family calls, Registry
   behavior, and feature-gated provider exports using offline mocks and local wire fixtures.
+- `bedrock_structured_repair.rs` exercises offline Amazon Bedrock ConverseStream structured-output
+  repair through `siumai::runtime` (`required-features = ["aws-bedrock", "runtime", "json-schema"]`).
 - `live_smoke.rs` contains explicitly ignored tests for configured live providers. It is not
   part of ordinary offline runs.
 
@@ -25,9 +27,10 @@ workspace suite covers every retained package before release.
 Run the facade contract with no default features, one provider feature, or all features:
 
 ```text
-cargo nextest run -p siumai --no-default-features --test facade_v2_contract
-cargo nextest run -p siumai --no-default-features --features openai --test facade_v2_contract
-cargo nextest run -p siumai --all-features --test facade_v2_contract
+cargo nextest run -p siumai --no-default-features --test facade_contract
+cargo nextest run -p siumai --no-default-features --features openai --test facade_contract
+cargo nextest run -p siumai --all-features --test facade_contract
+cargo nextest run -p siumai --no-default-features --features aws-bedrock,runtime,json-schema --test bedrock_structured_repair
 ```
 
 The multimodal example's argument tests are offline and do not invoke its `main` or read media
@@ -38,7 +41,7 @@ cargo test -p siumai --no-default-features --features openai,runtime --example m
 ```
 
 Do not add an unregistered Rust test file here. Add facade assembly and usage contracts to
-`facade_v2_contract.rs` and provider protocol, transport, policy, or wire behavior to the
+`facade_contract.rs` and provider protocol, transport, policy, or wire behavior to the
 crate that owns it.
 
 External wire fixtures live beside the protocol or provider test that executes them. Do not add a

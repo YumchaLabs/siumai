@@ -39,7 +39,7 @@ rustdoc-args = ["--cfg", "docsrs"]
 [dependencies]
 async-trait.workspace = true
 futures.workspace = true
-futures-timer = "3.0.4"
+futures-timer.workspace = true
 serde.workspace = true
 serde_json.workspace = true
 siumai-core = { workspace = true, default-features = false }
@@ -153,8 +153,13 @@ all-providers = [
 ]
 
 [[test]]
-name = "facade_v2_contract"
-path = "tests/facade_v2_contract.rs"
+name = "facade_contract"
+path = "tests/facade_contract.rs"
+
+[[test]]
+name = "bedrock_structured_repair"
+path = "tests/bedrock_structured_repair.rs"
+required-features = ["aws-bedrock", "runtime", "json-schema"]
 
 [[test]]
 name = "live_smoke"

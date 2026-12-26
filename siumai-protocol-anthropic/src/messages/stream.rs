@@ -111,10 +111,14 @@ impl MessagesStreamDecoder {
     }
 
     fn decode_frame(&mut self, frame: &str) -> Result<Vec<LanguageStreamEvent>, Error> {
-        if frame.trim() == "[DONE]" {
+        let trimmed = frame.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        if trimmed == "[DONE]" {
             return Err(MessagesCodecError::UnexpectedEof.into());
         }
-        let envelope = serde_json::from_str::<Value>(frame)
+        let envelope = serde_json::from_str::<Value>(trimmed)
             .map_err(MessagesCodecError::json_decode)
             .map_err(Error::from)?;
         let event = serde_json::from_value::<StreamEventWire>(envelope.clone())
@@ -345,7 +349,7 @@ impl MessagesStreamDecoder {
                 reason: refusal_reason,
             });
         }
-        if let Some(usage) = event.field("usage") {
+        if let Some(usage) = event.field("usage").filter(|value| !value.is_null()) {
             let usage = serde_json::from_value::<UsageWire>(usage.clone())
                 .map_err(MessagesCodecError::json_decode)?;
             self.usage.merge(usage);
@@ -664,7 +668,7 @@ impl ActiveBlock {
             }),
             "thinking" => {
                 let signature = match object.get("signature") {
-                    None => String::new(),
+                    None | Some(Value::Null) => String::new(),
                     Some(Value::String(signature)) => signature.clone(),
                     Some(_) => {
                         return Err(MessagesCodecError::ProtocolViolation {

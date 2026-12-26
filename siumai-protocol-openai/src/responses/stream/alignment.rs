@@ -79,9 +79,13 @@ impl ResponsesStreamDecoder {
             object.get("status").and_then(Value::as_str),
             Some("failed" | "cancelled")
         );
-        let output = object
+        let output_entry = object
             .entry("output")
-            .or_insert_with(|| Value::Array(Vec::new()))
+            .or_insert_with(|| Value::Array(Vec::new()));
+        if output_entry.is_null() {
+            *output_entry = Value::Array(Vec::new());
+        }
+        let output = output_entry
             .as_array_mut()
             .ok_or_else(|| protocol_error("OpenAI Responses terminal output must be an array"))?;
         self.turn_budget.ensure_output_items(output.len())?;
