@@ -4,6 +4,12 @@ This file lists noteworthy changes. Sections are grouped by version to make upgr
 
 ## [Unreleased]
 
+## [0.14.0](https://github.com/YumchaLabs/siumai/compare/v0.13.0...v0.14.0) - 2026-12-26
+
+### Added
+
+- *(protocols)* [**breaking**] relay-resilient stream decoding and v0.14.0 legacy cleanup ([#55](https://github.com/YumchaLabs/siumai/pull/55))
+
 > Migration guide: [docs/migration/v0.14.md](https://github.com/YumchaLabs/siumai/blob/main/docs/migration/v0.14.md)
 
 ### Breaking Changes
