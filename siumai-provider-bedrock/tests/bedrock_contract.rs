@@ -7,7 +7,8 @@ use async_trait::async_trait;
 use serde_json::json;
 use siumai_core::{
     CallOptions, EmbeddingModel, EmbeddingRequest, Error, ErrorKind, LanguageModel,
-    LanguageRequest, Message, Model, ModelFamily, Provider, ReplayDomain, ReplayDomainId,
+    LanguageRequest, Message, Model, ModelFamily, ModelId, ModelLifecycle, ModelOperation,
+    Provider, ReplayDomain, ReplayDomainId,
 };
 use siumai_provider_bedrock::{
     AuthRefresh, BedrockConfigError, BedrockCredential, BedrockCredentialSource, BedrockProvider,
@@ -23,8 +24,6 @@ use wiremock::{
 mod converse;
 #[path = "bedrock_contract/eventstream.rs"]
 mod eventstream;
-#[path = "bedrock_contract/image_edit.rs"]
-mod image_edit;
 #[path = "bedrock_contract/invoke.rs"]
 mod invoke;
 #[path = "bedrock_contract/rerank.rs"]
@@ -71,23 +70,26 @@ fn official_endpoints_validate_regions_and_publish_family_identity() {
             format!("bedrock-runtime.{region}.{suffix}")
         );
         assert_eq!(provider.provider_id().as_str(), "amazon-bedrock");
-        assert_eq!(provider.profile().verified_claims().unwrap().len(), 4);
+        assert_eq!(provider.profile().verified_claims().unwrap().len(), 2);
         let language = provider
             .language("arn:aws:bedrock:eu-west-1:123456789012:inference-profile/vendor.future-v2:0")
             .unwrap();
         let embedding = provider.clone().embedding("future.embed-v2").unwrap();
-        let image = provider.image("future.image-v2").unwrap();
         assert_eq!(language.descriptor().platform(), Some("aws"));
         assert_eq!(language.descriptor().protocol(), Some("bedrock-converse"));
         assert_eq!(language.descriptor().api_mode(), Some("converse"));
         assert_eq!(embedding.descriptor().protocol(), Some("bedrock-invoke"));
         assert_eq!(embedding.descriptor().api_mode(), Some("invoke"));
-        assert_eq!(image.family(), ModelFamily::Image);
+        assert_eq!(embedding.family(), ModelFamily::Embedding);
         assert_eq!(
             language.descriptor().instance_id(),
-            image.descriptor().instance_id()
+            embedding.descriptor().instance_id()
         );
-        assert!(provider.registration().is_ok());
+        let registration = provider.registration().unwrap();
+        assert!(registration.supports_family(ModelFamily::Language));
+        assert!(registration.supports_family(ModelFamily::Embedding));
+        assert!(!registration.supports_family(ModelFamily::Image));
+        assert!(!registration.supports_family(ModelFamily::ImageEdit));
     }
     for invalid in [
         "",
@@ -108,6 +110,47 @@ fn official_endpoints_validate_regions_and_publish_family_identity() {
             .with_credential(BedrockCredential::api_key("fixture-key"))
             .build();
         assert!(matches!(result, Err(BedrockConfigError::InvalidRegion)));
+    }
+}
+
+#[test]
+fn official_catalog_dates_claude_language_advisories() {
+    let provider = BedrockProvider::builder()
+        .with_region("us-east-1")
+        .with_credential(BedrockCredential::api_key("fixture"))
+        .build()
+        .unwrap();
+    let profile = provider.profile();
+    let claims = profile.verified_claims().unwrap();
+    assert!(!claims.iter().any(|claim| {
+        matches!(
+            claim.scope().family(),
+            ModelFamily::Image | ModelFamily::ImageEdit
+        )
+    }));
+    let scope = claims
+        .iter()
+        .find(|claim| claim.scope().family() == ModelFamily::Language)
+        .unwrap()
+        .scope();
+    let catalog = profile.catalog().unwrap();
+    for (ids, date) in [
+        (
+            [models::CLAUDE_SONNET_4_6, models::CLAUDE_SONNET_5_5],
+            "2026-12-10",
+        ),
+        (
+            [models::CLAUDE_OPUS_5_6, models::CLAUDE_SONNET_5_6],
+            "2026-12-24",
+        ),
+    ] {
+        for id in ids {
+            let row = catalog.get(scope, &ModelId::new(id).unwrap()).unwrap();
+            assert_eq!(row.lifecycle(), &ModelLifecycle::Active);
+            assert!(row.operations().contains(&ModelOperation::Generate));
+            assert!(row.operations().contains(&ModelOperation::Stream));
+            assert_eq!(row.evidence().verified_at().value().to_string(), date);
+        }
     }
 }
 

@@ -65,7 +65,7 @@ repository script:
 cargo check -p siumai --no-default-features --lib
 cargo check -p siumai --no-default-features --features registry --lib
 cargo check -p siumai --no-default-features --features runtime --lib
-cargo nextest run -p siumai --all-features --test facade_v2_contract
+cargo nextest run -p siumai --all-features --test facade_contract
 cargo nextest run -p siumai-runtime --all-features
 cargo check -p siumai --no-default-features --features <provider> --lib
 cargo check -p siumai --no-default-features --features all-providers --lib

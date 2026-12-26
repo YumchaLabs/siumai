@@ -1,7 +1,10 @@
 use std::collections::BTreeMap;
 
-use serde_json::{Map, Value};
+#[cfg(any(feature = "openrouter", feature = "mistral"))]
+use serde_json::Map;
+use serde_json::Value;
 use siumai_core::{Error, ProviderOptionError, TypedProviderOptions};
+#[cfg(any(feature = "openrouter", feature = "mistral"))]
 use siumai_protocol_openai::chat_completions::is_protected_option_field;
 
 pub(super) fn decode_options<T>(extra: BTreeMap<String, Value>) -> Result<T, Error>
@@ -16,6 +19,7 @@ where
     Ok(options)
 }
 
+#[cfg(any(feature = "openrouter", feature = "mistral"))]
 pub(super) fn encode_options<T: TypedProviderOptions>(
     options: &T,
 ) -> Result<BTreeMap<String, Value>, Error> {
@@ -36,6 +40,7 @@ pub(super) fn valid_option_text(value: &str) -> bool {
     !value.is_empty() && value.trim() == value && !value.chars().any(char::is_control)
 }
 
+#[cfg(any(feature = "openrouter", feature = "mistral"))]
 pub(super) fn apply_raw_chat_options(
     body: &mut Value,
     raw: Option<&Map<String, Value>>,

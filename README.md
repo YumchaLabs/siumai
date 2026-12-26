@@ -7,7 +7,7 @@ contracts (`Language`, `Embedding`, `Image`, `ImageEdit`, `Speech`, `Transcripti
 
 ## Quickstart
 
-Siumai `0.13.0` requires Rust 1.95 or later. Run a two-turn agent with a scripted model and no
+Siumai `0.14.0` requires Rust 1.95 or later. Run a two-turn agent with a scripted model and no
 provider credentials from the workspace root.
 
 ```sh
@@ -24,7 +24,7 @@ Add `siumai` to your application with the provider and runtime features you need
 
 ```toml
 [dependencies]
-siumai = { version = "0.13.0", default-features = false, features = ["openai", "runtime"] }
+siumai = { version = "0.14.0", default-features = false, features = ["openai", "runtime"] }
 futures = "0.3"
 tokio = { version = "1", features = ["macros", "rt-multi-thread"] }
 ```
@@ -72,8 +72,8 @@ resolution. Model identifiers remain open caller-supplied strings.
 |---|---|---|
 | Language | `generate_text`, `stream_text`, `generate_object`, `stream_object` | `openai`, `anthropic`, `google` / `gemini`, `vertex_gemini`, `bedrock`, `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure_openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia`, `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere` |
 | Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai::embedding`, `google::embedding` / `gemini::embedding`, `vertex_gemini::embedding`, `bedrock::embedding`, `azure_openai::embedding`, `mistral::embedding`, `perplexity::embedding`, `alibaba::embedding`, `cohere::embedding` |
-| Image | `generate_image` | `openai::image`, `google::image` / `gemini::image`, `vertex_gemini::image`, `bedrock::image`, `azure_openai::image`, `volcengine::image`, `xai::image`, `minimax::image` |
-| Image Edit | `edit_image` | `openai::image_edit`, `bedrock::image_edit` |
+| Image | `generate_image` | `openai::image`, `google::image` / `gemini::image`, `vertex_gemini::image`, `azure_openai::image`, `volcengine::image`, `xai::image`, `minimax::image` |
+| Image Edit | `edit_image` | `openai::image_edit` |
 | Speech | `generate_speech` | `openai::speech`, `google::speech` / `gemini::speech`, `azure_openai::speech`, `groq::speech`, `deepgram::speech`, `elevenlabs::speech`, `xai::speech`, `minimax::speech` |
 | Transcription | `transcribe` | `openai::transcription`, `azure_openai::transcription`, `mistral::transcription`, `groq::transcription`, `cohere::transcription`, `deepgram::transcription`, `elevenlabs::transcription`, `xai::transcription` |
 | Rerank | `rerank` | `bedrock::rerank`, `cohere::rerank` |
@@ -122,7 +122,7 @@ and `stream_object`, returning a single canonical `RunOutcome<T>` (`Completed`, 
 See [structured output](siumai/examples/structured_and_tools.rs),
 [offline delegation and state](siumai/examples/agent_delegation_and_state.rs),
 [tool repair and multimodal output](siumai/examples/tool_repair_and_multimodal_output.rs), and
-[migrating from 0.12 to 0.13](docs/migration/v0.13.md).
+[migrating from 0.13 to 0.14](docs/migration/v0.14.md).
 
 ## Compose middleware, failover, and test offline
 
@@ -199,6 +199,7 @@ middleware layering) when the host needs deterministic local `route:model` looku
 ## Documentation
 
 - [Facade guide and code samples](siumai/README.md)
+- [Migrating from 0.13.0 to 0.14.0](docs/migration/v0.14.md)
 - [Migrating from 0.12.x to 0.13.0](docs/migration/v0.13.md)
 - [Migrating from 0.11.0 to 0.12.0](docs/migration/v0.12.md)
 - [Architecture and ownership map](docs/architecture/overview.md)

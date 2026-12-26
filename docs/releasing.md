@@ -18,7 +18,7 @@ cargo check --locked -p siumai --no-default-features --features registry --lib
 cargo check --locked -p siumai --no-default-features --features all-providers --lib
 cargo check --locked -p siumai --no-default-features --features openai-responses-websocket,openai-realtime --lib
 python3 -B scripts/test-workspace.py examples
-cargo nextest run --locked -p siumai --no-default-features --features openai,anthropic,registry --test facade_v2_contract
+cargo nextest run --locked -p siumai --no-default-features --features openai,anthropic,registry --test facade_contract
 # Set RUSTDOCFLAGS="-D warnings" in your shell environment, then run:
 cargo doc --locked --workspace --all-features --no-deps
 cargo test --locked --doc --workspace --all-features
@@ -36,7 +36,7 @@ Pull requests run the full workspace suite across Ubuntu and Windows; hermetic m
 also compile the facade without default features for bare, Registry-only, OpenAI,
 Anthropic, Google, Bedrock, all-provider, and combined Responses WebSocket/Realtime feature
 ownership paths, compile all 14 facade examples with their exact minimal Cargo features via
-`scripts/test-workspace.py examples`, and run `facade_v2_contract` under `--no-default-features
+`scripts/test-workspace.py examples`, and run `facade_contract` under `--no-default-features
 --features openai,anthropic,registry`. Together they protect the canonical concrete-to-erased
 construction path and provider-backed dispatch behavior. This remains a small fixed Cargo-native
 gate rather than a provider-by-feature matrix or a custom public-symbol policy script. Pull

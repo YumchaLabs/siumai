@@ -281,10 +281,19 @@ where
             let mut framing = SseFrames::new(Box::pin(body), &limits, "provider returned an invalid Anthropic Messages SSE stream");
             let with_context = |error: Error| error.with_context(context.clone());
             let mut held_terminal = None;
+            let mut done_after_terminal = false;
             while let Some(frames) = framing.next_batch().await.map_err(with_context)? {
                 let mut pending_events = Vec::new();
                 for frame in frames {
                     if held_terminal.is_some() {
+                        let trimmed = frame.data().trim();
+                        if trimmed.is_empty() {
+                            continue;
+                        }
+                        if trimmed == "[DONE]" && !done_after_terminal {
+                            done_after_terminal = true;
+                            continue;
+                        }
                         Err(Error::new(
                             ErrorKind::Protocol,
                             "Anthropic Messages stream emitted an SSE frame after terminal settlement",
@@ -321,6 +330,10 @@ where
                     yield event;
                     return;
                 }
+            }
+            if let Some(event) = held_terminal.take() {
+                yield event;
+                return;
             }
             let events = protocol
                 .finish()
@@ -384,6 +397,82 @@ async fn terminal_drains_only_the_buffered_sse_tail() {
                 assert!(error.to_string().contains("after terminal settlement"));
             }
             other => panic!("unexpected terminals: {other:?}"),
+        }
+    }
+}
+
+#[cfg(test)]
+#[tokio::test(start_paused = true)]
+async fn terminal_tolerates_single_trailing_done_and_keepalive_across_chunk_boundaries() {
+    use futures_util::{StreamExt, stream};
+    use siumai_core::{
+        Cancellation, LanguageStreamEvent, ProviderId, ProviderScope, StreamTerminal,
+    };
+
+    const MESSAGE: &str = concat!(
+        "data: {\"type\":\"message_start\",\"message\":{\"id\":\"msg_stream\",",
+        "\"type\":\"message\",\"role\":\"assistant\",\"model\":\"fixture\",\"usage\":{\"input_tokens\":1}}}\n\n",
+        "data: {\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":0}}\n\n",
+        "data: {\"type\":\"message_stop\"}\n\n",
+    );
+
+    for (chunks, succeeds) in [
+        (vec![format!("{MESSAGE}data: [DONE]\n\n")], true),
+        (vec![format!("{MESSAGE}data: \n\n")], true),
+        (vec![format!("{MESSAGE}data:   \n\ndata: [DONE]\n\n")], true),
+        (
+            vec![format!("{MESSAGE}data: [DO"), "NE]\n\n".to_string()],
+            true,
+        ),
+        (
+            vec![MESSAGE.to_string(), "data: [DONE]\n\n".to_string()],
+            true,
+        ),
+        (
+            vec![format!("{MESSAGE}data: [DONE]\n\ndata: [DONE]\n\n")],
+            false,
+        ),
+        (
+            vec![
+                format!("{MESSAGE}data: [DONE]\n\ndata: [DO"),
+                "NE]\n\n".to_string(),
+            ],
+            false,
+        ),
+        (
+            vec![format!(
+                "{MESSAGE}data: [DONE]\n\ndata: {{\"type\":\"ping\"}}\n\n"
+            )],
+            false,
+        ),
+    ] {
+        let scope = ProviderScope::new(ProviderId::new("test-compatible").unwrap());
+        let decoder = MessagesStreamDecoder::new(scope, ModelId::new("fixture").unwrap());
+        let body = stream::iter(chunks.into_iter().map(Ok)).chain(stream::pending());
+        let events = tokio::time::timeout(
+            std::time::Duration::from_secs(1),
+            decode_sse_stream(
+                Cancellation::new(),
+                body,
+                TransportLimits::default(),
+                decoder,
+                ErrorContext::default(),
+            )
+            .collect::<Vec<_>>(),
+        )
+        .await
+        .expect("terminal settlement must not wait for HTTP EOF");
+        let terminals = events
+            .iter()
+            .filter_map(LanguageStreamEvent::terminal)
+            .collect::<Vec<_>>();
+        match terminals.as_slice() {
+            [StreamTerminal::Completed { .. }] if succeeds => {}
+            [StreamTerminal::Failed { error, .. }] if !succeeds => {
+                assert_eq!(error.kind(), ErrorKind::Protocol);
+                assert!(error.to_string().contains("after terminal settlement"));
+            }
+            other => panic!("unexpected terminals for succeeds={succeeds}: {other:?}"),
         }
     }
 }

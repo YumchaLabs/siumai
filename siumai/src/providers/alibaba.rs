@@ -17,9 +17,7 @@ pub use siumai_providers_compat::alibaba::{
     AlibabaPromptCacheOptions, AlibabaPromptCacheTtl, AlibabaProvider, AlibabaProviderBuilder,
     AlibabaToolCache, AlibabaWorkspaceEndpoint, AlibabaWorkspaceEndpointError, BearerCredential,
     CredentialRequest, CredentialSourceError, DynamicCredentialSource, EMBEDDING_API_MODE_ID,
-    EMBEDDING_PROTOCOL_ID, EMBEDDING_SOURCE, EMBEDDING_VERIFIED_ON,
-    LEGACY_SINGAPORE_EMBEDDING_BASE_URL, LEGACY_SINGAPORE_LANGUAGE_BASE_URL,
-    LEGACY_SINGAPORE_MESSAGES_BASE_URL, LEGACY_SINGAPORE_ORIGIN, MESSAGES_SOURCE,
+    EMBEDDING_PROTOCOL_ID, EMBEDDING_SOURCE, EMBEDDING_VERIFIED_ON, MESSAGES_SOURCE,
     MESSAGES_VERIFIED_ON,
 };
 
@@ -31,10 +29,10 @@ pub mod experimental {
         AlibabaVideoOutputFormat, AlibabaVideoParameters, AlibabaVideoProviderBuilderExt,
         AlibabaVideoProviderExt, AlibabaVideoReferenceTaskType, AlibabaVideoRequest,
         AlibabaVideoRequestError, AlibabaVideoShotType, AlibabaVideoUsage, HAPPYWAN,
-        HAPPYWAN_PRIME, HAPPYWAN_PRIME_US, LEGACY_SINGAPORE_VIDEO_BASE_URL, VIDEO_API_MODE_ID,
-        VIDEO_CANCEL_SOURCE, VIDEO_HAPPYWAN_SOURCE, VIDEO_IMAGE_SOURCE, VIDEO_PROTOCOL_ID,
-        VIDEO_REFERENCE_SOURCE, VIDEO_TEXT_SOURCE, WAN_2_7_I2V, WAN_2_7_I2V_SNAPSHOT, WAN_2_7_R2V,
-        WAN_2_7_R2V_SNAPSHOT, WAN_2_7_T2V, WAN_2_7_T2V_SNAPSHOT,
+        HAPPYWAN_PRIME, HAPPYWAN_PRIME_US, VIDEO_API_MODE_ID, VIDEO_CANCEL_SOURCE,
+        VIDEO_HAPPYWAN_SOURCE, VIDEO_IMAGE_SOURCE, VIDEO_PROTOCOL_ID, VIDEO_REFERENCE_SOURCE,
+        VIDEO_TEXT_SOURCE, WAN_2_7_I2V, WAN_2_7_I2V_SNAPSHOT, WAN_2_7_R2V, WAN_2_7_R2V_SNAPSHOT,
+        WAN_2_7_T2V, WAN_2_7_T2V_SNAPSHOT,
     };
 }
 

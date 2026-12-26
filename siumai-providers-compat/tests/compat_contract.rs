@@ -24,12 +24,7 @@ mod catalog;
 ))]
 #[path = "compat_contract/cn_vendors_refresh.rs"]
 mod cn_vendors_refresh;
-#[cfg(any(
-    feature = "openrouter",
-    feature = "azure-openai",
-    feature = "mistral",
-    feature = "perplexity"
-))]
+#[cfg(any(feature = "openrouter", feature = "azure-openai", feature = "mistral"))]
 #[path = "compat_contract/deep_presets_contract.rs"]
 mod deep_presets_contract;
 #[cfg(feature = "deepseek")]

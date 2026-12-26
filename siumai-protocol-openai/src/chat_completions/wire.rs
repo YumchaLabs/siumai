@@ -68,6 +68,7 @@ pub(crate) struct ChatResponseWire {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct ChoiceWire {
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub index: u32,
     pub message: AssistantMessageWire,
     pub finish_reason: Option<String>,
@@ -148,6 +149,7 @@ pub(crate) struct ChatStreamChunkWire {
 
 #[derive(Debug, Deserialize)]
 pub(crate) struct StreamChoiceWire {
+    #[serde(default, deserialize_with = "crate::null_as_default")]
     pub index: u32,
     #[serde(default, deserialize_with = "crate::null_as_default")]
     pub delta: DeltaWire,

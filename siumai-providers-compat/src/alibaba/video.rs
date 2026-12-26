@@ -22,7 +22,6 @@ use crate::internal::video as portable;
 use siumai_compat_core::http::decode_json;
 use siumai_compat_core::media::{accept_headers, contextualize, execute, post_json};
 
-pub const LEGACY_SINGAPORE_VIDEO_BASE_URL: &str = "https://dashscope-intl.aliyuncs.com/api/v1";
 pub const VIDEO_API_MODE_ID: &str = "video-job";
 pub const VIDEO_PROTOCOL_ID: &str = "alibaba-native";
 pub const VIDEO_TEXT_SOURCE: &str =
@@ -348,8 +347,6 @@ pub struct AlibabaVideoRequest {
     negative_prompt: Option<String>,
     #[serde(default, skip_serializing_if = "Vec::is_empty")]
     media: Vec<AlibabaVideoMedia>,
-    #[serde(rename = "img_url", skip_serializing_if = "Option::is_none")]
-    legacy_image_url: Option<String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     audio_url: Option<String>,
     #[serde(default)]
@@ -362,7 +359,6 @@ impl AlibabaVideoRequest {
             prompt: None,
             negative_prompt: None,
             media: Vec::new(),
-            legacy_image_url: None,
             audio_url: None,
             parameters: AlibabaVideoParameters::new(),
         }
@@ -391,11 +387,6 @@ impl AlibabaVideoRequest {
         self
     }
 
-    pub fn with_legacy_image_url(mut self, image_url: impl Into<String>) -> Self {
-        self.legacy_image_url = Some(image_url.into());
-        self
-    }
-
     pub fn with_audio_url(mut self, audio_url: impl Into<String>) -> Self {
         self.audio_url = Some(audio_url.into());
         self
@@ -421,11 +412,7 @@ impl AlibabaVideoRequest {
         {
             return Err(AlibabaVideoRequestError::EmptyNegativePrompt);
         }
-        if self.prompt.is_none()
-            && self.media.is_empty()
-            && self.legacy_image_url.is_none()
-            && self.audio_url.is_none()
-        {
+        if self.prompt.is_none() && self.media.is_empty() && self.audio_url.is_none() {
             return Err(AlibabaVideoRequestError::MissingInput);
         }
         for (index, media) in self.media.iter().enumerate() {
@@ -452,20 +439,6 @@ impl AlibabaVideoRequest {
             {
                 return Err(AlibabaVideoRequestError::InvalidMediaDuration { index });
             }
-        }
-        if self
-            .legacy_image_url
-            .as_ref()
-            .is_some_and(|value| value.trim().is_empty())
-        {
-            return Err(AlibabaVideoRequestError::EmptyLegacyImageUrl);
-        }
-        if self
-            .legacy_image_url
-            .as_deref()
-            .is_some_and(|value| !is_inline_image(value) && !portable::is_request_http_url(value))
-        {
-            return Err(AlibabaVideoRequestError::InvalidLegacyImageUrl);
         }
         if self
             .audio_url
@@ -500,7 +473,6 @@ impl fmt::Debug for AlibabaVideoRequest {
             .field("has_prompt", &self.prompt.is_some())
             .field("has_negative_prompt", &self.negative_prompt.is_some())
             .field("media_count", &self.media.len())
-            .field("has_legacy_image_url", &self.legacy_image_url.is_some())
             .field("has_audio_url", &self.audio_url.is_some())
             .field("parameters", &self.parameters)
             .finish()
@@ -566,10 +538,6 @@ pub enum AlibabaVideoRequestError {
     InvalidMediaUrl { index: usize },
     #[error("Alibaba video media item {index} has an invalid duration")]
     InvalidMediaDuration { index: usize },
-    #[error("Alibaba legacy image URL must not be empty")]
-    EmptyLegacyImageUrl,
-    #[error("Alibaba legacy image URL has an invalid media source")]
-    InvalidLegacyImageUrl,
     #[error("Alibaba video audio URL must not be empty")]
     EmptyAudioUrl,
     #[error("Alibaba video audio URL has an invalid media source")]
@@ -1232,8 +1200,6 @@ struct AlibabaVideoWireInput<'a> {
     negative_prompt: Option<&'a String>,
     #[serde(skip_serializing_if = "Vec::is_empty")]
     media: &'a Vec<AlibabaVideoMedia>,
-    #[serde(rename = "img_url", skip_serializing_if = "Option::is_none")]
-    legacy_image_url: Option<&'a String>,
     #[serde(skip_serializing_if = "Option::is_none")]
     audio_url: Option<&'a String>,
 }
@@ -1244,7 +1210,6 @@ impl<'a> From<&'a AlibabaVideoRequest> for AlibabaVideoWireInput<'a> {
             prompt: request.prompt.as_ref(),
             negative_prompt: request.negative_prompt.as_ref(),
             media: &request.media,
-            legacy_image_url: request.legacy_image_url.as_ref(),
             audio_url: request.audio_url.as_ref(),
         }
     }
@@ -1434,12 +1399,6 @@ mod tests {
             assert_eq!(
                 AlibabaVideoRequest::image("prompt", invalid).validate(),
                 Err(AlibabaVideoRequestError::InvalidMediaUrl { index: 0 })
-            );
-            assert_eq!(
-                AlibabaVideoRequest::new()
-                    .with_legacy_image_url(invalid)
-                    .validate(),
-                Err(AlibabaVideoRequestError::InvalidLegacyImageUrl)
             );
             assert_eq!(
                 AlibabaVideoRequest::new()

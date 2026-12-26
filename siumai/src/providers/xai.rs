@@ -33,13 +33,11 @@ pub mod models {
     };
 }
 
-/// Typed xAI options for Chat, Responses, reasoning, and live search.
+/// Typed xAI options for Chat, Responses, and reasoning.
 pub mod options {
     pub use siumai_providers_compat::xai::{
-        NewsSearchSource, RssSearchSource, SearchMode, SearchSource, WebSearchSource,
-        XSearchSource, XaiChatOptions, XaiChatReasoningEffort, XaiReasoningSummary,
-        XaiResponseInclude, XaiResponsesOptions, XaiResponsesReasoningEffort, XaiSearchParameters,
-        XaiServiceTier,
+        XaiChatOptions, XaiChatReasoningEffort, XaiReasoningSummary, XaiResponseInclude,
+        XaiResponsesOptions, XaiResponsesReasoningEffort, XaiServiceTier,
     };
 }
 

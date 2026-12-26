@@ -15,8 +15,7 @@
 //! Product-specific lifecycles remain owned by this crate. Use
 //! [`OpenAiProvider::responses_resource`], [`OpenAiProvider::conversations`],
 //! [`OpenAiProvider::files`], [`OpenAiProvider::batches`],
-//! [`OpenAiProvider::vector_stores`], and [`OpenAiProvider::skills`] directly
-//! (also available via [`experimental::skills::OpenAiSkillsProviderExt`]).
+//! [`OpenAiProvider::vector_stores`], and [`OpenAiProvider::skills`] directly.
 //! Hosted/server tools are provider-executed wire data and never become
 //! caller-owned portable tool calls.
 //!

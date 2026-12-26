@@ -29,7 +29,7 @@ pub struct GenerateContentStreamDecoder {
     response_model: Option<ModelId>,
     model_status: Option<Value>,
     prompt_feedback: Option<Value>,
-    usage_metadata: Option<Value>,
+    usage_metadata: Option<Map<String, Value>>,
     candidate_metadata: Map<String, Value>,
     candidate_metadata_bytes: usize,
     grounding: Option<GroundingMetadata>,
@@ -88,19 +88,26 @@ impl GenerateContentStreamDecoder {
                 "Gemini Generate Content SSE frame exceeded the protocol limit",
             ));
         }
-        if frame.trim() == "[DONE]" {
+        let trimmed = frame.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        if trimmed == "[DONE]" {
+            if self.finish_reason.is_some() || self.prompt_blocked {
+                return Ok(Vec::new());
+            }
             return Err(Error::protocol_violation(
                 "stable Gemini Generate Content does not define a DONE sentinel",
             ));
         }
-        let value = serde_json::from_str::<Value>(frame).map_err(|source| {
+        let value = serde_json::from_str::<Value>(trimmed).map_err(|source| {
             Error::new(
                 ErrorKind::Protocol,
                 "provider returned malformed Gemini Generate Content SSE JSON",
             )
             .with_source(source)
         })?;
-        if value.get("error").is_some() {
+        if value.get("error").is_some_and(|error| !error.is_null()) {
             let error = self.in_band_error(&value);
             let partial = self.partial_output();
             let terminal = if error.kind() == ErrorKind::Cancelled {
@@ -131,64 +138,75 @@ impl GenerateContentStreamDecoder {
             });
         }
 
-        if let Some(model_status) = object.get("modelStatus") {
+        if let Some(model_status) = object.get("modelStatus").filter(|value| !value.is_null()) {
             ensure_value_limit(model_status, MAX_STREAM_METADATA_BYTES)?;
             self.model_status = Some(model_status.clone());
         }
-        if let Some(prompt_feedback) = object.get("promptFeedback") {
+        if let Some(prompt_feedback) = object
+            .get("promptFeedback")
+            .filter(|value| !value.is_null())
+        {
             self.record_prompt_feedback(prompt_feedback, &mut events)?;
         }
-        if let Some(candidates) = object.get("candidates") {
+        if let Some(candidates) = object.get("candidates").filter(|value| !value.is_null()) {
             self.record_candidates(candidates, &mut events)?;
         }
-        if let Some(usage_metadata) = object.get("usageMetadata") {
-            let wire = serde_json::from_value::<UsageMetadataWire>(usage_metadata.clone())
+        if let Some(usage_metadata) = object.get("usageMetadata").filter(|value| !value.is_null()) {
+            let incoming = usage_metadata.as_object().ok_or_else(|| {
+                Error::protocol_violation(
+                    "Gemini Generate Content streamed malformed usage metadata",
+                )
+            })?;
+            let mut merged = self.usage_metadata.clone().unwrap_or_default();
+            for (key, value) in incoming {
+                if !value.is_null() {
+                    merged.insert(key.clone(), value.clone());
+                }
+            }
+            ensure_value_limit(&merged, MAX_STREAM_METADATA_BYTES)?;
+            let wire = serde_json::from_value::<UsageMetadataWire>(Value::Object(merged.clone()))
                 .map_err(|source| {
-                    Error::protocol_violation(
-                        "Gemini Generate Content streamed malformed usage metadata",
-                    )
-                    .with_source(source)
-                })?;
+                Error::protocol_violation(
+                    "Gemini Generate Content streamed malformed usage metadata",
+                )
+                .with_source(source)
+            })?;
             let usage = super::language::decode_usage(Some(wire))?;
-            self.usage_metadata = Some(usage_metadata.clone());
+            self.usage_metadata = Some(merged);
             events.push(LanguageStreamEvent::Usage(UsageUpdate::snapshot(usage)));
         }
         Ok(events)
     }
 
     fn update_identity(&mut self, object: &Map<String, Value>) -> Result<(), Error> {
-        if let Some(response_id) = object.get("responseId").and_then(Value::as_str) {
+        if self.response_id.is_none()
+            && let Some(response_id) = object
+                .get("responseId")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        {
             if !valid_bounded_text(response_id, MAX_STREAM_ID_BYTES) {
                 return Err(Error::protocol_violation(
                     "Gemini Generate Content stream returned an invalid response ID",
                 ));
             }
-            match &self.response_id {
-                Some(existing) if existing != response_id => {
-                    return Err(Error::protocol_violation(
-                        "Gemini Generate Content stream changed its response ID",
-                    ));
-                }
-                Some(_) => {}
-                None => self.response_id = Some(response_id.to_string()),
-            }
+            self.response_id = Some(response_id.to_string());
         }
-        if let Some(model) = object.get("modelVersion").and_then(Value::as_str) {
+        if self.response_model.is_none()
+            && let Some(model) = object
+                .get("modelVersion")
+                .and_then(Value::as_str)
+                .map(str::trim)
+                .filter(|value| !value.is_empty())
+        {
             let model = ModelId::new(model).map_err(|source| {
                 Error::protocol_violation(
                     "Gemini Generate Content stream returned an invalid model ID",
                 )
                 .with_source(source)
             })?;
-            match &self.response_model {
-                Some(existing) if existing != &model => {
-                    return Err(Error::protocol_violation(
-                        "Gemini Generate Content stream changed its response model",
-                    ));
-                }
-                Some(_) => {}
-                None => self.response_model = Some(model),
-            }
+            self.response_model = Some(model);
         }
         Ok(())
     }
@@ -250,7 +268,7 @@ impl GenerateContentStreamDecoder {
         }
         self.candidate_seen = true;
 
-        if let Some(content) = candidate.get("content") {
+        if let Some(content) = candidate.get("content").filter(|value| !value.is_null()) {
             let content = content.as_object().ok_or_else(|| {
                 Error::protocol_violation("Gemini streamed candidate content was not an object")
             })?;
@@ -526,7 +544,10 @@ impl GenerateContentStreamDecoder {
             root.insert("promptFeedback".to_string(), prompt_feedback.clone());
         }
         if let Some(usage_metadata) = &self.usage_metadata {
-            root.insert("usageMetadata".to_string(), usage_metadata.clone());
+            root.insert(
+                "usageMetadata".to_string(),
+                Value::Object(usage_metadata.clone()),
+            );
         }
 
         if let Some(finish_reason) = &self.finish_reason {
@@ -579,6 +600,7 @@ impl GenerateContentStreamDecoder {
         let usage = self
             .usage_metadata
             .clone()
+            .map(Value::Object)
             .map(serde_json::from_value::<UsageMetadataWire>)
             .transpose()
             .ok()
@@ -777,8 +799,8 @@ fn ensure_size_limit(length: usize, maximum: usize) -> Result<(), Error> {
 mod tests {
     use super::*;
     use siumai_core::{
-        ApiModeId, LanguageCompletionReason, LanguageTermination, PlatformId, ProtocolId,
-        ProviderId, ReplayDomain, ReplayDomainId, UsageValue,
+        ApiModeId, LanguageCompletionReason, LanguageIncompleteReason, LanguageTermination,
+        PlatformId, ProtocolId, ProviderId, ReplayDomain, ReplayDomainId, UsageValue,
     };
 
     fn decoder() -> GenerateContentStreamDecoder {
@@ -1108,5 +1130,252 @@ mod tests {
             panic!("expected completed response");
         };
         assert_eq!(response.output_text().as_deref(), Some("ok"));
+    }
+
+    #[test]
+    fn stream_ignores_null_error_empty_keepalives_and_null_optional_fields() {
+        let mut decoder = decoder();
+        assert!(decoder.decode("").unwrap().is_empty());
+        assert!(decoder.decode("   \t\r\n  ").unwrap().is_empty());
+        decoder
+            .decode(
+                &json!({
+                    "error": null,
+                    "modelStatus": null,
+                    "promptFeedback": null,
+                    "candidates": null,
+                    "usageMetadata": null
+                })
+                .to_string(),
+            )
+            .unwrap();
+        decoder
+            .decode(
+                &json!({
+                    "error": null,
+                    "candidates": [{
+                        "index": 0,
+                        "content": null
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        decoder
+            .decode(
+                &json!({
+                    "error": null,
+                    "candidates": [{
+                        "index": 0,
+                        "content": {"role": "model", "parts": [{"text": "hello"}]},
+                        "finishReason": "STOP"
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let events = decoder.finish().unwrap();
+        let Some(StreamTerminal::Completed { response }) =
+            events.last().and_then(LanguageStreamEvent::terminal)
+        else {
+            panic!("expected completed response");
+        };
+        assert_eq!(response.output_text().as_deref(), Some("hello"));
+    }
+
+    #[test]
+    fn stream_merges_partial_usage_metadata_across_frames_and_shares_with_partial_and_terminal() {
+        let mut decoder = decoder();
+        let first_events = decoder
+            .decode(
+                &json!({
+                    "candidates": [{
+                        "index": 0,
+                        "content": {"role": "model", "parts": [{"text": "hi"}]}
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": 10,
+                        "cachedContentTokenCount": 0,
+                        "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 10}]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let first_usage = first_events
+            .iter()
+            .find_map(|event| match event {
+                LanguageStreamEvent::Usage(update) => Some(update.usage()),
+                _ => None,
+            })
+            .expect("first usage event");
+        assert_eq!(first_usage.input_tokens, UsageValue::Known(10));
+        assert_eq!(first_usage.cache_read_tokens, UsageValue::Known(0));
+        assert_eq!(first_usage.output_tokens, UsageValue::Unknown);
+
+        let second_events = decoder
+            .decode(
+                &json!({
+                    "candidates": [{
+                        "index": 0,
+                        "content": {"role": "model", "parts": [{"text": "!"}]},
+                        "finishReason": "STOP"
+                    }],
+                    "usageMetadata": {
+                        "promptTokenCount": null,
+                        "candidatesTokenCount": 4,
+                        "totalTokenCount": 14,
+                        "promptTokensDetails": [{"modality": "TEXT", "tokenCount": 10}, {"modality": "AUDIO", "tokenCount": 2}]
+                    }
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let second_usage = second_events
+            .iter()
+            .find_map(|event| match event {
+                LanguageStreamEvent::Usage(update) => Some(update.usage()),
+                _ => None,
+            })
+            .expect("second usage event");
+        assert_eq!(second_usage.input_tokens, UsageValue::Known(10));
+        assert_eq!(second_usage.cache_read_tokens, UsageValue::Known(0));
+        assert_eq!(second_usage.output_tokens, UsageValue::Known(4));
+        assert_eq!(second_usage.total_tokens, UsageValue::Known(14));
+        assert_eq!(second_usage.audio_input_tokens, UsageValue::Known(2));
+
+        let partial = decoder.partial_output().expect("partial output");
+        assert_eq!(partial.usage().input_tokens, UsageValue::Known(10));
+        assert_eq!(partial.usage().cache_read_tokens, UsageValue::Known(0));
+        assert_eq!(partial.usage().output_tokens, UsageValue::Known(4));
+        assert_eq!(partial.usage().total_tokens, UsageValue::Known(14));
+
+        let settled = decoder.finish().unwrap();
+        let Some(StreamTerminal::Completed { response }) =
+            settled.last().and_then(LanguageStreamEvent::terminal)
+        else {
+            panic!("expected completed response");
+        };
+        assert_eq!(response.usage().input_tokens, UsageValue::Known(10));
+        assert_eq!(response.usage().cache_read_tokens, UsageValue::Known(0));
+        assert_eq!(response.usage().output_tokens, UsageValue::Known(4));
+        assert_eq!(response.usage().total_tokens, UsageValue::Known(14));
+        assert_eq!(response.usage().audio_input_tokens, UsageValue::Known(2));
+    }
+
+    #[test]
+    fn stream_trims_and_preserves_first_established_response_id_and_model_version() {
+        let mut decoder = decoder();
+        decoder
+            .decode(
+                &json!({
+                    "responseId": "   ",
+                    "modelVersion": "",
+                    "candidates": [{
+                        "index": 0,
+                        "content": {"role": "model", "parts": [{"text": "a"}]}
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        decoder
+            .decode(
+                &json!({
+                    "responseId": " resp-first ",
+                    "modelVersion": " gemini-3.6-flash-001 ",
+                    "candidates": [{
+                        "index": 0,
+                        "content": {"role": "model", "parts": [{"text": "b"}]}
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        decoder
+            .decode(
+                &json!({
+                    "responseId": "resp-drifted",
+                    "modelVersion": "gemini-3.6-flash-002",
+                    "candidates": [{
+                        "index": 0,
+                        "content": {"role": "model", "parts": [{"text": "c"}]},
+                        "finishReason": "STOP"
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        let events = decoder.finish().unwrap();
+        let Some(StreamTerminal::Completed { response }) =
+            events.last().and_then(LanguageStreamEvent::terminal)
+        else {
+            panic!("expected completed response");
+        };
+        assert_eq!(response.id(), Some("resp-first"));
+        assert_eq!(
+            response.model().map(ModelId::as_str),
+            Some("gemini-3.6-flash-001")
+        );
+        assert_eq!(response.output_text().as_deref(), Some("abc"));
+    }
+
+    #[test]
+    fn stream_tolerates_done_sentinel_only_after_finish_reason_or_prompt_block() {
+        let mut early = decoder();
+        early
+            .decode(
+                &json!({
+                    "candidates": [{
+                        "index": 0,
+                        "content": {"role": "model", "parts": [{"text": "partial"}]}
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert_eq!(
+            early.decode("[DONE]").unwrap_err().kind(),
+            ErrorKind::ProtocolViolation
+        );
+
+        let mut after_finish = decoder();
+        after_finish
+            .decode(
+                &json!({
+                    "candidates": [{
+                        "index": 0,
+                        "content": {"role": "model", "parts": [{"text": "done"}]},
+                        "finishReason": "STOP"
+                    }]
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert!(after_finish.decode("[DONE]").unwrap().is_empty());
+        let events = after_finish.finish().unwrap();
+        assert!(matches!(
+            events.last().and_then(LanguageStreamEvent::terminal),
+            Some(StreamTerminal::Completed { response }) if response.output_text().as_deref() == Some("done")
+        ));
+
+        let mut after_block = decoder();
+        after_block
+            .decode(
+                &json!({
+                    "promptFeedback": {"blockReason": "SAFETY"}
+                })
+                .to_string(),
+            )
+            .unwrap();
+        assert!(after_block.decode("[DONE]").unwrap().is_empty());
+        let events = after_block.finish().unwrap();
+        assert!(matches!(
+            events.last().and_then(LanguageStreamEvent::terminal),
+            Some(StreamTerminal::Completed { response })
+                if response.termination()
+                    == &LanguageTermination::Incomplete(LanguageIncompleteReason::ContentFilter)
+                    && response.content() == [ContentPart::Refusal { reason: None }]
+        ));
     }
 }

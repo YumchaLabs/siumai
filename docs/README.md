@@ -8,7 +8,7 @@ rules below before relying on it.
 
 | Area | Document | Status |
 |---|---|---|
-| Getting started | [Workspace README](../README.md), [facade guide](../siumai/README.md) | `0.13.0` quickstart, eight-family dual-namespace selectors, streaming audio, remote catalog, and Cargo features |
+| Getting started | [Workspace README](../README.md), [facade guide](../siumai/README.md) | `0.14.0` quickstart, eight-family dual-namespace selectors, streaming audio, remote catalog, and Cargo features |
 | Repository working rules | [AGENTS.md](../AGENTS.md) | Current |
 | Contributor guide | [CONTRIBUTING.md](../CONTRIBUTING.md) | Current provider and validation checklist |
 | Architecture | [Architecture overview](architecture/overview.md) | Current crate ownership and dependency flow |
@@ -25,9 +25,9 @@ rules below before relying on it.
 | Gemini API | [Gemini API guide](providers/google.md) | Dated Interactions, Generate Content, and resource evidence |
 | Gemini on Vertex AI | [Vertex Gemini guide](providers/google-vertex-gemini.md) | Standard and Express setup, token rotation, and family support |
 | Claude on Vertex AI | [Vertex Anthropic guide](providers/google-vertex-anthropic.md) | Project-scoped Anthropic Messages evidence |
-| Amazon Bedrock | [Amazon Bedrock guide](providers/amazon-bedrock.md) | Converse, InvokeModel, credential rotation, and image model lifecycle |
+| Amazon Bedrock | [Amazon Bedrock guide](providers/amazon-bedrock.md) | Converse, InvokeModel embeddings, credential rotation, and Agent Runtime Rerank |
 | Other provider guides | [Cohere](providers/cohere.md), [DeepSeek](providers/deepseek.md), [MiniMax](providers/minimax.md) | Dated provider/API-mode and resource evidence |
-| Breaking API migration | [0.12.x to 0.13.0](migration/v0.13.md), [0.11.0 to 0.12.0](migration/v0.12.md) | `0.13.0` breaking API, runtime, transport, streaming audio, MCP, and server migration |
+| Breaking API migration | [0.13.0 to 0.14.0](migration/v0.14.md), [0.12.x to 0.13.0](migration/v0.13.md), [0.11.0 to 0.12.0](migration/v0.12.md) | `0.14.0` retired compatibility removals and relay stream resilience, plus earlier guides |
 | Migrating from other SDKs | [From Vercel AI SDK, rig, and async-openai](migration/from-other-sdks.md) | Side-by-side API mapping, failover, deferred tools, and gateway patterns |
 | Release process | [Releasing](releasing.md) | Current manual workflow and known release-plz restart limitation |
 

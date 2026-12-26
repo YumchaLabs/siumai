@@ -83,13 +83,12 @@ models that cannot suppress server-side tools. [Chat API](https://openrouter.ai/
 [Transforms](https://openrouter.ai/docs/guides/features/message-transforms) ·
 [Usage accounting](https://openrouter.ai/blog/announcements/smarter-charts-inline-svgs-and-live-usage-accounting/)
 
-Starting in Siumai `0.13.0`, `PerplexityProvider` defaults to `PerplexityApiMode::Agent`
-(`POST /v1/agent`) and implements `EmbeddingModelProvider` (`POST /v1/embeddings`):
+`PerplexityProvider` executes language requests on the Perplexity Agent API (`POST /v1/agent`)
+and implements `EmbeddingModelProvider` (`POST /v1/embeddings`):
 
 | Surface | Selector / handle | Wire operation and typed options |
 |---|---|---|
-| Agent API (default) | `perplexity(model_or_preset)` / `provider.agent(...)` | `POST /v1/agent`. Accepts an Agent preset (`fast`, `low`, `medium`, `high`, `xhigh`) or explicit model ID. `PerplexityAgentOptions` exposes `instructions`, native `tools`, fallback `models`, `max_steps`, `max_tool_calls`, `previous_response_id`, `store`, `language_preference`, `reasoning` (`PerplexityAgentReasoning`), and `skills`. Supports `CallOptions::with_tools_disabled(true)` (sets `max_tool_calls: 0` and omits tools/skills) and projects citation URLs into canonical citation parts in both buffered and streaming responses. [Agent API](https://docs.perplexity.ai/docs/agent-api/overview) |
-| Legacy Sonar | `PerplexityProvider::builder().with_api_mode(PerplexityApiMode::Sonar)` / `provider.sonar(model)` | `POST /v1/sonar` compatibility mode. `PerplexityOptions` exposes search mode, domain, recency and date filters, search context, location, and `disable_search`. General tool suppression is unavailable on legacy Sonar. [Sonar migration](https://docs.perplexity.ai/docs/agent-api/migrate-from-sonar/overview) · [Search filters](https://docs.perplexity.ai/docs/legacy/sonar/filters) |
+| Agent API | `perplexity(model_or_preset)` / `provider.agent(...)` | `POST /v1/agent`. Accepts an Agent preset (`fast`, `low`, `medium`, `high`, `xhigh`) or explicit model ID. `PerplexityAgentOptions` exposes `instructions`, native `tools`, fallback `models`, `max_steps`, `max_tool_calls`, `previous_response_id`, `store`, `language_preference`, `reasoning` (`PerplexityAgentReasoning`), and `skills`. Supports `CallOptions::with_tools_disabled(true)` (sets `max_tool_calls: 0` and omits tools/skills) and projects citation URLs into canonical citation parts in both buffered and streaming responses. [Agent API](https://docs.perplexity.ai/docs/agent-api/overview) |
 | Quantized Embeddings | `perplexity::embedding(model)` / `provider.embedding(model)` | `POST /v1/embeddings`. Accepts up to 512 inputs per call with optional `EmbeddingRequest::with_dimensions` and `PerplexityEmbeddingOptions::encoding_format` (`PerplexityEmbeddingEncodingFormat::Base64Int8` default or `Base64Binary`). |
 
 [Together compatibility guide](https://docs.together.ai/docs/inference/openai-compatibility) ·
@@ -134,6 +133,17 @@ assistant reasoning as `reasoning_content`), with provider-specific defaults whe
 - **Mistral**: enables `ContentThinkingMode::MistralContentBlocks`.
 - **Cerebras**: sends `MaxOutputTokensField::MaxCompletionTokens` and replays reasoning in `reasoning`.
 - **DeepInfra**: configures `ReasoningTokenAccounting::ExcludedFromCompletion`.
+
+For streaming resilience across third-party gateways and relays,
+`ChatCompletionsDialect::openai_compatible()` enables
+`ChatCompletionsStreamIdentityPolicy::PreserveFirst` (preserving the first established `id` and
+`model` while recording a deduplicated sanitized `Warning` instead of aborting the stream),
+tolerates `service_tier` / `system_fingerprint` drift, empty keepalive frames, missing
+single-choice `index`, empty tool-call continuation `type`, clean EOF after a `finish_reason`
+(`ChatCompletionsStreamEndPolicy::DoneOrCleanEofAfterFinishReason`), and `[DONE]` fallback when
+`finish_reason` was omitted (`with_allow_done_without_finish_reason(true)`). In contrast,
+`ChatCompletionsDialect::generic()` keeps official OpenAI baseline strictness
+(`ChatCompletionsStreamIdentityPolicy::Strict`, `DoneSentinel`, and mandatory `finish_reason`).
 
 Both the generic `OpenAiCompatibleProviderBuilder` / `OpenAiCompatibleProfile` and **all 13 preset
 builders** expose `.with_endpoint(...)` (accepting `EndpointConfig`, or `AzureEndpoint` on Azure)
@@ -193,5 +203,5 @@ API mode.
   deployment.
 
 See the [transport contract](../architecture/transport-contract.md) and the
-[v0.13 migration guide](../migration/v0.13.md). The facade contract suite exercises buffered
+[v0.14 migration guide](../migration/v0.14.md). The facade contract suite exercises buffered
 generation and SSE against an in-process endpoint, including unauthenticated calls.

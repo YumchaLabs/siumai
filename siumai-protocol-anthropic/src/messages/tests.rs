@@ -809,3 +809,101 @@ fn stream_error_event_is_a_canonical_failed_terminal() {
     ));
     assert!(!format!("{:?}", events).contains("private body"));
 }
+
+#[test]
+fn stream_tolerates_empty_keepalives_null_usage_and_null_thinking_signature() {
+    // Strict mode: null initial signature is accepted when followed by signature_delta.
+    let mut strict = MessagesStreamDecoder::new(scope(), model());
+    assert!(strict.decode("").unwrap().is_empty());
+    assert!(strict.decode("   \t\r\n ").unwrap().is_empty());
+    for frame in [
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_null_fields",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-fable-5",
+                "usage": null
+            }
+        }),
+        json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "thinking", "thinking": "", "signature": null}
+        }),
+        json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "thinking_delta", "thinking": "plan"}
+        }),
+        json!({
+            "type": "content_block_delta",
+            "index": 0,
+            "delta": {"type": "signature_delta", "signature": "sig-1"}
+        }),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": null
+        }),
+    ] {
+        strict.decode(&frame.to_string()).unwrap();
+    }
+    let terminal = strict.decode(r#"{"type":"message_stop"}"#).unwrap();
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+        terminal.last()
+    else {
+        panic!("expected completed terminal: {terminal:?}");
+    };
+    assert!(response.content().iter().any(|part| matches!(
+        part,
+        ContentPart::Reasoning { text } if text == "plan"
+    )));
+    assert!(response.content().iter().any(|part| matches!(
+        part,
+        ContentPart::ProviderOpaque(item) if item.data()["signature"] == "sig-1"
+    )));
+
+    // Lenient mode: null thinking signature without signature_delta succeeds.
+    let mut lenient =
+        MessagesStreamDecoder::new(scope(), model()).with_decode_mode(MessagesDecodeMode::Lenient);
+    for frame in [
+        json!({
+            "type": "message_start",
+            "message": {
+                "id": "msg_null_lenient",
+                "type": "message",
+                "role": "assistant",
+                "model": "claude-fable-5",
+                "usage": null
+            }
+        }),
+        json!({
+            "type": "content_block_start",
+            "index": 0,
+            "content_block": {"type": "thinking", "thinking": "rough", "signature": null}
+        }),
+        json!({"type": "content_block_stop", "index": 0}),
+        json!({
+            "type": "message_delta",
+            "delta": {"stop_reason": "end_turn"},
+            "usage": null
+        }),
+    ] {
+        lenient.decode(&frame.to_string()).unwrap();
+    }
+    let terminal = lenient.decode(r#"{"type":"message_stop"}"#).unwrap();
+    let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+        terminal.last()
+    else {
+        panic!("expected completed lenient terminal: {terminal:?}");
+    };
+    assert_eq!(
+        response.content(),
+        &[ContentPart::Reasoning {
+            text: "rough".to_string()
+        }]
+    );
+}

@@ -47,6 +47,7 @@ url = "2.5"
 # Async runtime
 tokio = { version = "1.55.0", features = ["rt-multi-thread", "macros", "time", "sync", "fs", "io-util", "net", "process"] }
 futures = "0.3"
+futures-timer = "3.0.4"
 
 # Streaming
 bytes = { version = "1", features = ["serde"] }
@@ -113,6 +114,7 @@ axum = "0.8"
 http-body-util = "0.1"
 
 # Dev dependencies
+regex = "1"
 wiremock = "0.6"
 tokio-rustls = { version = "0.26.6", default-features = false, features = ["aws_lc_rs", "tls12"] }
 

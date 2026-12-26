@@ -3,25 +3,21 @@ use std::fmt;
 use std::sync::Arc;
 
 use async_trait::async_trait;
-use jiff::civil::Date;
 use serde::{Deserialize, Serialize};
 use serde_json::{Map, Value};
 use siumai_core::{
     ApiStability, CallOptions, CatalogError, EmbeddingLimits, EmbeddingModel, EmbeddingRequest,
-    EmbeddingResponse, Error, ErrorKind, GenericSupportClaim, InvalidId, Model, ModelCatalog,
-    ModelDescriptor, ModelFamily, ModelId, ModelOperation, ProfileError, ProfileId,
-    ProviderInstanceId, ProviderOptionError, ProviderOptionSelection, ProviderOptions,
-    ProviderProfile, ProviderScope, ResponseMetadata, SupportScope, TypedProviderOptions, Usage,
-    UsageValue, VerificationDate, VerifiedFidelity,
+    EmbeddingResponse, Error, ErrorKind, GenericSupportClaim, InvalidId, Model, ModelDescriptor,
+    ModelFamily, ModelId, ModelOperation, ProfileError, ProfileId, ProviderInstanceId,
+    ProviderOptionError, ProviderOptionSelection, ProviderOptions, ProviderProfile, ProviderScope,
+    ResponseMetadata, SupportScope, TypedProviderOptions, Usage, UsageValue,
 };
 use siumai_transport::{ProviderTransport, ReplaySafety, RequestBuildError};
 
 use crate::alibaba::native_error::{self, response_request_id};
 use siumai_compat_core::http::decode_json;
 use siumai_compat_core::media::{accept_headers, contextualize, execute, post_json};
-use siumai_compat_core::support::{active_models, protocol_evidence, verified_profile};
 
-pub const LEGACY_SINGAPORE_EMBEDDING_BASE_URL: &str = "https://dashscope-intl.aliyuncs.com/api/v1";
 pub const EMBEDDING_SOURCE: &str =
     "https://www.alibabacloud.com/help/en/model-studio/text-embedding-synchronous-api";
 pub const EMBEDDING_VERIFIED_ON: &str = "2026-08-06";
@@ -34,7 +30,6 @@ const EMBEDDING_TARGET: &str = "services/embeddings/text-embedding/text-embeddin
 
 pub(crate) fn support_profile(
     scope: &ProviderScope,
-    verified_endpoint: bool,
 ) -> Result<ProviderProfile, AlibabaEmbeddingProfileError> {
     let support_scope = SupportScope::new(
         scope.provider_id().clone(),
@@ -53,37 +48,10 @@ pub(crate) fn support_profile(
             .ok_or(AlibabaEmbeddingProfileError::MissingApiMode)?,
     );
     let profile_id = ProfileId::new("alibaba-embedding")?;
-
-    if !verified_endpoint {
-        return Ok(ProviderProfile::generic(
-            profile_id,
-            GenericSupportClaim::new(support_scope, ApiStability::Experimental),
-        ));
-    }
-
-    let verified_at = VerificationDate::new(
-        Date::strptime("%Y-%m-%d", EMBEDDING_VERIFIED_ON)
-            .map_err(|_| AlibabaEmbeddingProfileError::InvalidVerificationDate)?,
-    );
-    let evidence = protocol_evidence::<AlibabaEmbeddingProfileError>(
-        EMBEDDING_SOURCE,
-        verified_at,
-        "alibaba-native-embedding-2026-08",
-    )?;
-    let entries = active_models::<AlibabaEmbeddingProfileError>(
-        &[TEXT_EMBEDDING_V4, TEXT_EMBEDDING_V3],
-        &support_scope,
-        ModelOperation::Embed,
-        &evidence,
-    )
-    .collect::<Result<Vec<_>, _>>()?;
-    Ok(verified_profile(
+    Ok(ProviderProfile::generic(
         profile_id,
-        VerifiedFidelity::Native,
-        ApiStability::Stable,
-        [(support_scope, evidence)],
-        ModelCatalog::new(entries)?,
-    )?)
+        GenericSupportClaim::new(support_scope, ApiStability::Experimental),
+    ))
 }
 
 #[derive(Debug, thiserror::Error)]

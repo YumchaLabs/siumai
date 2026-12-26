@@ -4,9 +4,10 @@ use serde_json::{Map, Value};
 use siumai_core::{
     Citation, ContentPart, DEFAULT_OPAQUE_ITEM_LIMIT,
     DEFAULT_PARTIAL_LANGUAGE_OUTPUT_ITEM_BYTE_LIMIT, DEFAULT_TOOL_INPUT_BYTE_LIMIT,
-    DecoderLifecycle, Error, ErrorKind, ExecutionOwner, LanguageStreamDecoder, LanguageStreamEvent,
-    LanguageTermination, ModelId, PartialLanguageOutput, PartialLanguageOutputPart, ProviderScope,
-    ResponseDiagnostics, StreamTerminal, ToolCall, Usage, UsageUpdate,
+    DecoderLifecycle, Error, ErrorKind, ExecutionOwner, LanguageCompletionReason,
+    LanguageStreamDecoder, LanguageStreamEvent, LanguageTermination, ModelId,
+    PartialLanguageOutput, PartialLanguageOutputPart, ProviderScope, ResponseDiagnostics,
+    StreamTerminal, ToolCall, Usage, UsageUpdate, Warning,
 };
 
 use crate::openai_error::{SanitizedJsonError, classify_stream_error};
@@ -23,7 +24,9 @@ use super::response::{
     with_refusal_termination,
 };
 use super::wire::{ChatStreamChunkWire, ToolCallDeltaWire, UsageWire, WireMessageContent};
-use super::{ChatCompletionsDialect, ChatCompletionsStreamEndPolicy};
+use super::{
+    ChatCompletionsDialect, ChatCompletionsStreamEndPolicy, ChatCompletionsStreamIdentityPolicy,
+};
 
 const MAX_STREAM_TOOL_CALLS: usize = 256;
 
@@ -101,14 +104,18 @@ pub struct ChatCompletionsStreamDecoder {
     citations: Vec<Citation>,
     tools: BTreeMap<u32, ToolAssembly>,
     next_auto_tool_index: u32,
-    last_tool_index: Option<u32>,
     order: Vec<ContentOrder>,
     usage: Usage,
     raw_usage: RawStreamUsageState,
     audio_output_observed: bool,
     streamed_logprobs: Option<Value>,
+    streamed_logprobs_bytes: usize,
     streamed_audio: Option<Map<String, Value>>,
+    streamed_audio_bytes: usize,
     response_metadata: BTreeMap<String, Value>,
+    warnings: Vec<Warning>,
+    response_id_drift_warned: bool,
+    model_id_drift_warned: bool,
     termination: Option<LanguageTermination>,
     response_diagnostics: ResponseDiagnostics,
 }
@@ -172,14 +179,18 @@ impl ChatCompletionsStreamDecoder {
             citations: Vec::new(),
             tools: BTreeMap::new(),
             next_auto_tool_index: 0,
-            last_tool_index: None,
             order: Vec::new(),
             usage: Usage::default(),
             raw_usage: RawStreamUsageState::default(),
             audio_output_observed: false,
             streamed_logprobs: None,
+            streamed_logprobs_bytes: 0,
             streamed_audio: None,
+            streamed_audio_bytes: 0,
             response_metadata: BTreeMap::new(),
+            warnings: Vec::new(),
+            response_id_drift_warned: false,
+            model_id_drift_warned: false,
             termination: None,
             response_diagnostics: ResponseDiagnostics::default(),
         }
@@ -214,7 +225,11 @@ impl ChatCompletionsStreamDecoder {
                 )
                 .with_source(source)
             })?;
-        if data.trim() == "[DONE]" {
+        let trimmed = data.trim();
+        if trimmed.is_empty() {
+            return Ok(Vec::new());
+        }
+        if trimmed == "[DONE]" {
             return self.complete();
         }
 
@@ -286,7 +301,11 @@ impl ChatCompletionsStreamDecoder {
 
         reject_legacy_function_call(&choice.delta.extra)?;
         if let Some(logprobs) = choice.logprobs.filter(|value| !value.is_null()) {
-            accumulate_logprobs(&mut self.streamed_logprobs, logprobs)?;
+            accumulate_logprobs(
+                &mut self.streamed_logprobs,
+                &mut self.streamed_logprobs_bytes,
+                logprobs,
+            )?;
         }
         if let Some(audio) = choice
             .delta
@@ -294,7 +313,11 @@ impl ChatCompletionsStreamDecoder {
             .get("audio")
             .filter(|value| !value.is_null())
         {
-            accumulate_audio(&mut self.streamed_audio, audio)?;
+            accumulate_audio(
+                &mut self.streamed_audio,
+                &mut self.streamed_audio_bytes,
+                audio,
+            )?;
         }
         if let Some(delta) = reasoning_text(&choice.delta.extra, &self.dialect)? {
             self.push_reasoning_delta(delta, &mut events);
@@ -367,16 +390,20 @@ impl ChatCompletionsStreamDecoder {
         }
         if let Some(reason) = choice.finish_reason.filter(|reason| !reason.is_empty()) {
             let termination = decode_finish_reason(&reason)?;
-            if self
-                .termination
-                .as_ref()
-                .is_some_and(|existing| existing != &termination)
-            {
-                return Err(protocol_error(
-                    "Chat Completions stream changed its finish reason",
-                ));
-            }
-            self.termination = Some(termination);
+            self.termination = Some(match self.termination.take() {
+                None => termination,
+                Some(existing) if existing == termination => existing,
+                Some(LanguageTermination::Completed(LanguageCompletionReason::Stop))
+                    if matches!(
+                        termination,
+                        LanguageTermination::Completed(LanguageCompletionReason::ToolCalls)
+                            | LanguageTermination::Incomplete(_)
+                    ) =>
+                {
+                    termination
+                }
+                Some(existing) => existing,
+            });
         }
         Ok(events)
     }
@@ -428,30 +455,67 @@ impl ChatCompletionsStreamDecoder {
         chunk: &ChatStreamChunkWire,
         events: &mut Vec<LanguageStreamEvent>,
     ) -> Result<(), Error> {
-        if let Some(id) = chunk.id.as_deref().filter(|id| !id.is_empty()) {
+        if let Some(id) = chunk
+            .id
+            .as_deref()
+            .map(str::trim)
+            .filter(|id| !id.is_empty())
+        {
             if self
                 .response_id
                 .as_deref()
                 .is_some_and(|existing| existing != id)
             {
-                return Err(protocol_error(
-                    "Chat Completions stream changed its response ID",
-                ));
+                match self.dialect.stream_identity_policy() {
+                    ChatCompletionsStreamIdentityPolicy::Strict => {
+                        return Err(protocol_error(
+                            "Chat Completions stream changed its response ID",
+                        ));
+                    }
+                    ChatCompletionsStreamIdentityPolicy::PreserveFirst => {
+                        if !self.response_id_drift_warned {
+                            self.response_id_drift_warned = true;
+                            self.warnings.push(Warning::provider(
+                                "chat_stream_response_id_changed",
+                                "Chat Completions stream changed its response ID; preserved the first response ID",
+                            ));
+                        }
+                    }
+                }
+            } else {
+                self.response_id.get_or_insert_with(|| id.to_string());
             }
-            self.response_id.get_or_insert_with(|| id.to_string());
         }
-        if let Some(model) = chunk.model.as_deref().filter(|model| !model.is_empty()) {
-            let model = parse_model(Some(model), &self.requested_model)?;
-            if self
-                .response_model
-                .as_ref()
-                .is_some_and(|existing| existing != &model)
-            {
-                return Err(protocol_error(
-                    "Chat Completions stream changed its model ID",
-                ));
+        if let Some(raw_model) = chunk
+            .model
+            .as_deref()
+            .map(str::trim)
+            .filter(|model| !model.is_empty())
+        {
+            if let Some(existing) = &self.response_model {
+                if existing.as_str() != raw_model {
+                    match self.dialect.stream_identity_policy() {
+                        ChatCompletionsStreamIdentityPolicy::Strict => {
+                            let _ = parse_model(Some(raw_model), &self.requested_model)?;
+                            return Err(protocol_error(
+                                "Chat Completions stream changed its model ID",
+                            ));
+                        }
+                        ChatCompletionsStreamIdentityPolicy::PreserveFirst => {
+                            if !self.model_id_drift_warned {
+                                self.model_id_drift_warned = true;
+                                self.warnings.push(Warning::provider(
+                                    "chat_stream_model_id_changed",
+                                    "Chat Completions stream changed its model ID; preserved the first model ID",
+                                ));
+                            }
+                        }
+                    }
+                }
+            } else {
+                let model = parse_model(Some(raw_model), &self.requested_model)?;
+                self.response_model = Some(model);
             }
-            self.response_model.get_or_insert(model);
         }
         if !self.started {
             self.started = true;
@@ -466,33 +530,41 @@ impl ChatCompletionsStreamDecoder {
     fn resolve_tool_delta_index(&mut self, delta: &ToolCallDeltaWire) -> Result<u32, Error> {
         if let Some(index) = delta.index {
             self.next_auto_tool_index = self.next_auto_tool_index.max(index.saturating_add(1));
-            self.last_tool_index = Some(index);
             return Ok(index);
         }
-        if let Some(id) = delta.id.as_deref().filter(|value| !value.trim().is_empty())
+        let delta_id = delta.id.as_deref().filter(|value| !value.trim().is_empty());
+        if let Some(id) = delta_id
             && let Some((&existing_index, _)) = self
                 .tools
                 .iter()
                 .find(|(_, tool)| tool.id.as_deref() == Some(id))
         {
-            self.last_tool_index = Some(existing_index);
             return Ok(existing_index);
         }
-        let has_id = delta
-            .id
-            .as_deref()
-            .is_some_and(|value| !value.trim().is_empty());
-        let delta_name = delta
-            .function
-            .as_ref()
-            .and_then(|function| function.name.as_deref())
-            .filter(|value| !value.trim().is_empty());
-        if !has_id && let Some(last_index) = self.last_tool_index {
-            let can_continue_last = self.tools.get(&last_index).is_some_and(|tool| {
-                delta_name.is_none() || tool.name.is_none() || tool.name.as_deref() == delta_name
-            });
-            if can_continue_last {
-                return Ok(last_index);
+        if delta_id.is_none() {
+            let delta_name = delta
+                .function
+                .as_ref()
+                .and_then(|function| function.name.as_deref())
+                .filter(|value| !value.trim().is_empty());
+            if self.tools.len() == 1 {
+                let (&only_index, only_tool) = self
+                    .tools
+                    .iter()
+                    .next()
+                    .expect("single active tool was checked");
+                let can_continue_only = delta_name.is_none()
+                    || only_tool.name.is_none()
+                    || only_tool.name.as_deref() == delta_name;
+                if can_continue_only {
+                    return Ok(only_index);
+                }
+            } else if self.tools.len() > 1
+                && (delta_name.is_none() || self.tools.values().any(|tool| tool.name.is_none()))
+            {
+                return Err(protocol_error(
+                    "Chat Completions parallel tool delta omitted index and identity",
+                ));
             }
         }
         let mut index = self.next_auto_tool_index;
@@ -505,7 +577,6 @@ impl ChatCompletionsStreamDecoder {
             })?;
         }
         self.next_auto_tool_index = index.saturating_add(1);
-        self.last_tool_index = Some(index);
         Ok(index)
     }
 
@@ -514,12 +585,27 @@ impl ChatCompletionsStreamDecoder {
         delta: ToolCallDeltaWire,
         events: &mut Vec<LanguageStreamEvent>,
     ) -> Result<(), Error> {
-        if delta.kind.as_deref().is_some_and(|kind| kind != "function") {
+        if delta
+            .kind
+            .as_deref()
+            .filter(|kind| !kind.is_empty())
+            .is_some_and(|kind| kind != "function")
+        {
             return Err(protocol_error(
                 "Chat Completions stream emitted a non-function tool call",
             ));
         }
         let index = self.resolve_tool_delta_index(&delta)?;
+        if let Some(id) = delta.id.as_deref().filter(|value| !value.trim().is_empty())
+            && self
+                .tools
+                .iter()
+                .any(|(&other_index, tool)| other_index != index && tool.id.as_deref() == Some(id))
+        {
+            return Err(protocol_error(
+                "Chat Completions stream contained duplicate tool call IDs",
+            ));
+        }
         let is_new = !self.tools.contains_key(&index);
         if is_new && self.tools.len() >= MAX_STREAM_TOOL_CALLS {
             return Err(Error::new(
@@ -531,10 +617,10 @@ impl ChatCompletionsStreamDecoder {
         if is_new {
             self.order.push(ContentOrder::Tool(index));
         }
-        merge_identity(&mut tool.id, delta.id, "tool call ID")?;
+        merge_identity(&mut tool.id, delta.id)?;
         merge_tool_call_extra_content(&mut tool.extra_content, delta.extra_content)?;
         if let Some(function) = delta.function {
-            merge_identity(&mut tool.name, function.name, "tool function name")?;
+            merge_identity(&mut tool.name, function.name)?;
             let argument_delta = function.arguments.unwrap_or_default();
             if !argument_delta.is_empty() {
                 append_tool_input(&mut tool.arguments, &argument_delta)?;
@@ -570,10 +656,21 @@ impl ChatCompletionsStreamDecoder {
                 "Chat Completions stream ended before a response chunk",
             ));
         }
-        let termination = self
-            .termination
-            .clone()
-            .ok_or_else(|| protocol_error("Chat Completions stream omitted its finish reason"))?;
+        let termination = match self.termination.clone() {
+            Some(termination) => termination,
+            None if self.dialect.allows_done_without_finish_reason() => {
+                if !self.tools.is_empty() {
+                    LanguageTermination::Completed(LanguageCompletionReason::ToolCalls)
+                } else {
+                    LanguageTermination::Completed(LanguageCompletionReason::Stop)
+                }
+            }
+            None => {
+                return Err(protocol_error(
+                    "Chat Completions stream omitted its finish reason",
+                ));
+            }
+        };
         let mut events = Vec::new();
         if self.text_started {
             events.push(LanguageStreamEvent::TextEnd {
@@ -695,7 +792,7 @@ impl ChatCompletionsStreamDecoder {
         if let Some(audio) = self.streamed_audio.clone() {
             final_metadata.insert("audio".to_string(), Value::Object(audio));
         }
-        let response = build_response(
+        let mut response = build_response(
             self.response_id.clone(),
             response_model,
             content,
@@ -703,6 +800,9 @@ impl ChatCompletionsStreamDecoder {
             self.usage.clone(),
             selected_response_metadata(&final_metadata)?,
         )?;
+        if !self.warnings.is_empty() {
+            response = response.with_warnings(self.warnings.clone());
+        }
         events.push(LanguageStreamEvent::Terminal(StreamTerminal::Completed {
             response: Box::new(response),
         }));
@@ -805,10 +905,87 @@ fn append_tool_input(buffer: &mut String, delta: &str) -> Result<(), Error> {
     Ok(())
 }
 
-fn accumulate_logprobs(slot: &mut Option<Value>, incoming: Value) -> Result<(), Error> {
-    let mut candidate = slot.clone();
-    match (&mut candidate, incoming) {
+fn metadata_limit_error() -> Error {
+    Error::new(
+        ErrorKind::ResponseLimit,
+        "Chat Completions provider metadata exceeded its byte limit",
+    )
+}
+
+fn bounded_metadata_json_len(
+    value: &impl serde::Serialize,
+    maximum: usize,
+) -> Result<usize, Error> {
+    crate::outbound::json_size(value, maximum).map_err(|_| metadata_limit_error())
+}
+
+fn accumulate_logprobs(
+    slot: &mut Option<Value>,
+    byte_count: &mut usize,
+    incoming: Value,
+) -> Result<(), Error> {
+    match (slot, incoming) {
         (Some(Value::Object(existing)), Value::Object(delta)) => {
+            let mut entry_count = existing.len();
+            let mut added = 0usize;
+            let mut removed = 0usize;
+            for (key, value) in &delta {
+                if value.is_null() {
+                    continue;
+                }
+                match (existing.get(key), value) {
+                    (Some(Value::Array(items)), Value::Array(more)) => {
+                        if more.is_empty() {
+                            continue;
+                        }
+                        let more_bytes = bounded_metadata_json_len(
+                            value,
+                            DEFAULT_OPAQUE_ITEM_LIMIT.saturating_add(2),
+                        )?;
+                        let delta_bytes = if items.is_empty() {
+                            more_bytes.saturating_sub(2)
+                        } else {
+                            more_bytes.saturating_sub(1)
+                        };
+                        added = added
+                            .checked_add(delta_bytes)
+                            .ok_or_else(metadata_limit_error)?;
+                    }
+                    (Some(old_value), new_value) => {
+                        if old_value == new_value {
+                            continue;
+                        }
+                        let new_bytes =
+                            bounded_metadata_json_len(new_value, DEFAULT_OPAQUE_ITEM_LIMIT)?;
+                        let old_bytes =
+                            bounded_metadata_json_len(old_value, DEFAULT_OPAQUE_ITEM_LIMIT)?;
+                        added = added
+                            .checked_add(new_bytes)
+                            .ok_or_else(metadata_limit_error)?;
+                        removed = removed.saturating_add(old_bytes);
+                    }
+                    (None, new_value) => {
+                        let key_bytes = bounded_metadata_json_len(key, DEFAULT_OPAQUE_ITEM_LIMIT)?;
+                        let val_bytes =
+                            bounded_metadata_json_len(new_value, DEFAULT_OPAQUE_ITEM_LIMIT)?;
+                        let comma = usize::from(entry_count > 0);
+                        let entry_bytes = key_bytes
+                            .checked_add(1)
+                            .and_then(|total| total.checked_add(val_bytes))
+                            .and_then(|total| total.checked_add(comma))
+                            .ok_or_else(metadata_limit_error)?;
+                        added = added
+                            .checked_add(entry_bytes)
+                            .ok_or_else(metadata_limit_error)?;
+                        entry_count += 1;
+                    }
+                }
+            }
+            let next_bytes = (*byte_count)
+                .checked_add(added)
+                .and_then(|total| total.checked_sub(removed))
+                .filter(|&total| total <= DEFAULT_OPAQUE_ITEM_LIMIT)
+                .ok_or_else(metadata_limit_error)?;
             for (key, value) in delta {
                 if value.is_null() {
                     continue;
@@ -822,66 +999,94 @@ fn accumulate_logprobs(slot: &mut Option<Value>, incoming: Value) -> Result<(), 
                     }
                 }
             }
+            *byte_count = next_bytes;
         }
         (target, value) => {
+            let next_bytes = bounded_metadata_json_len(&value, DEFAULT_OPAQUE_ITEM_LIMIT)?;
             *target = Some(value);
+            *byte_count = next_bytes;
         }
     }
-    if let Some(ref value) = candidate {
-        let encoded_bytes = serde_json::to_vec(value)
-            .map_err(|source| {
-                Error::new(ErrorKind::Protocol, "logprobs was not valid JSON").with_source(source)
-            })?
-            .len();
-        if encoded_bytes > DEFAULT_OPAQUE_ITEM_LIMIT {
-            return Err(Error::new(
-                ErrorKind::ResponseLimit,
-                "Chat Completions provider metadata exceeded its byte limit",
-            ));
-        }
-    }
-    *slot = candidate;
     Ok(())
 }
 
-fn accumulate_audio(slot: &mut Option<Map<String, Value>>, incoming: &Value) -> Result<(), Error> {
+fn accumulate_audio(
+    slot: &mut Option<Map<String, Value>>,
+    byte_count: &mut usize,
+    incoming: &Value,
+) -> Result<(), Error> {
     let Some(delta) = incoming.as_object() else {
         return Ok(());
     };
-    let mut candidate = slot.clone().unwrap_or_default();
+    let base_bytes = if slot.is_some() { *byte_count } else { 2 };
+    let mut entry_count = slot.as_ref().map_or(0, Map::len);
+    let mut added = 0usize;
+    let mut removed = 0usize;
+    for (key, value) in delta {
+        if value.is_null() {
+            continue;
+        }
+        let existing_value = slot.as_ref().and_then(|map| map.get(key));
+        if matches!(key.as_str(), "data" | "transcript")
+            && let (Some(Value::String(_)), Some(piece)) = (existing_value, value.as_str())
+        {
+            if !piece.is_empty() {
+                let piece_bytes =
+                    bounded_metadata_json_len(&piece, DEFAULT_OPAQUE_ITEM_LIMIT.saturating_add(2))?;
+                added = added
+                    .checked_add(piece_bytes.saturating_sub(2))
+                    .ok_or_else(metadata_limit_error)?;
+            }
+            continue;
+        }
+        if let Some(old_value) = existing_value {
+            if old_value == value {
+                continue;
+            }
+            let new_bytes = bounded_metadata_json_len(value, DEFAULT_OPAQUE_ITEM_LIMIT)?;
+            let old_bytes = bounded_metadata_json_len(old_value, DEFAULT_OPAQUE_ITEM_LIMIT)?;
+            added = added
+                .checked_add(new_bytes)
+                .ok_or_else(metadata_limit_error)?;
+            removed = removed.saturating_add(old_bytes);
+        } else {
+            let key_bytes = bounded_metadata_json_len(key, DEFAULT_OPAQUE_ITEM_LIMIT)?;
+            let val_bytes = bounded_metadata_json_len(value, DEFAULT_OPAQUE_ITEM_LIMIT)?;
+            let comma = usize::from(entry_count > 0);
+            let entry_bytes = key_bytes
+                .checked_add(1)
+                .and_then(|total| total.checked_add(val_bytes))
+                .and_then(|total| total.checked_add(comma))
+                .ok_or_else(metadata_limit_error)?;
+            added = added
+                .checked_add(entry_bytes)
+                .ok_or_else(metadata_limit_error)?;
+            entry_count += 1;
+        }
+    }
+    let next_bytes = base_bytes
+        .checked_add(added)
+        .and_then(|total| total.checked_sub(removed))
+        .filter(|&total| total <= DEFAULT_OPAQUE_ITEM_LIMIT)
+        .ok_or_else(metadata_limit_error)?;
+    let map = slot.get_or_insert_with(Map::new);
     for (key, value) in delta {
         if value.is_null() {
             continue;
         }
         if matches!(key.as_str(), "data" | "transcript")
-            && let (Some(Value::String(existing)), Some(piece)) =
-                (candidate.get_mut(key), value.as_str())
+            && let (Some(Value::String(existing)), Some(piece)) = (map.get_mut(key), value.as_str())
         {
             existing.push_str(piece);
             continue;
         }
-        candidate.insert(key.clone(), value.clone());
+        map.insert(key.clone(), value.clone());
     }
-    let encoded_bytes = serde_json::to_vec(&candidate)
-        .map_err(|source| {
-            Error::new(ErrorKind::Protocol, "audio metadata was not valid JSON").with_source(source)
-        })?
-        .len();
-    if encoded_bytes > DEFAULT_OPAQUE_ITEM_LIMIT {
-        return Err(Error::new(
-            ErrorKind::ResponseLimit,
-            "Chat Completions provider metadata exceeded its byte limit",
-        ));
-    }
-    *slot = Some(candidate);
+    *byte_count = next_bytes;
     Ok(())
 }
 
-fn merge_identity(
-    current: &mut Option<String>,
-    incoming: Option<String>,
-    _field: &'static str,
-) -> Result<(), Error> {
+fn merge_identity(current: &mut Option<String>, incoming: Option<String>) -> Result<(), Error> {
     let Some(incoming) = incoming.filter(|value| !value.trim().is_empty()) else {
         return Ok(());
     };
@@ -1710,5 +1915,378 @@ mod tests {
         assert_eq!(response.usage().output_tokens, UsageValue::Known(25));
         assert_eq!(response.usage().total_tokens, UsageValue::Known(35));
         assert_eq!(response.usage().reasoning_tokens, UsageValue::Known(5));
+    }
+
+    #[test]
+    fn relay_metadata_drift_keepalive_empty_tool_type_and_missing_choice_index_succeed() {
+        let scope = ProviderScope::new(ProviderId::new("compat").unwrap())
+            .with_platform(PlatformId::new("public-api").unwrap())
+            .with_protocol(ProtocolId::new("openai").unwrap())
+            .with_api_mode(ApiModeId::new("chat-completions").unwrap())
+            .with_replay_domain(ReplayDomain::custom(
+                ReplayDomainId::new("compat-drift-test").unwrap(),
+            ));
+        let mut decoder = ChatCompletionsStreamDecoder::new(
+            scope,
+            ModelId::new("deepseek-chat").unwrap(),
+            ChatCompletionsDialect::openai_compatible(),
+        );
+        assert!(decoder.decode("").unwrap().is_empty());
+        assert!(decoder.decode("   \t  ").unwrap().is_empty());
+
+        let first = decoder
+            .decode(
+                r#"{"id":"  chat-relay-1  ","model":"  deepseek-chat  ","service_tier":"default","system_fingerprint":"fp_1","choices":[{"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"","function":{"name":"lookup","arguments":"{\"q\":"}}]}}]}"#,
+            )
+            .unwrap();
+        assert!(matches!(
+            first.first(),
+            Some(LanguageStreamEvent::Started {
+                id: Some(id),
+                model: Some(model)
+            }) if id == "chat-relay-1" && model.as_str() == "deepseek-chat"
+        ));
+
+        assert!(decoder.decode(" ").unwrap().is_empty());
+
+        decoder
+            .decode(
+                r#"{"id":"chat-relay-2","model":"proxy-alias-model","service_tier":"","system_fingerprint":"","choices":[{"index":null,"delta":{"tool_calls":[{"index":0,"type":"","function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}"#,
+            )
+            .unwrap();
+
+        decoder
+            .decode(
+                r#"{"id":"chat-relay-3","model":"trailing-usage-model","service_tier":"priority","system_fingerprint":"fp_2","choices":[{"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":3,"completion_tokens":2,"total_tokens":5}}"#,
+            )
+            .unwrap();
+
+        let terminal = decoder.decode("[DONE]").unwrap();
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+            terminal.last()
+        else {
+            panic!("expected completed terminal");
+        };
+        assert_eq!(response.id(), Some("chat-relay-1"));
+        assert_eq!(response.model().unwrap().as_str(), "deepseek-chat");
+        assert_eq!(
+            response.termination(),
+            &LanguageTermination::Completed(LanguageCompletionReason::ToolCalls)
+        );
+        assert_eq!(
+            response.provider_metadata()["openai"]["service_tier"],
+            "priority"
+        );
+        assert_eq!(
+            response.provider_metadata()["openai"]["system_fingerprint"],
+            "fp_2"
+        );
+        let warning_codes: Vec<_> = response
+            .warnings()
+            .iter()
+            .filter_map(|warning| match warning.kind() {
+                siumai_core::WarningKind::Provider { code } => Some(code.as_str()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(
+            warning_codes,
+            [
+                "chat_stream_response_id_changed",
+                "chat_stream_model_id_changed",
+            ]
+        );
+        assert!(decoder.decode("").is_err());
+    }
+
+    #[test]
+    fn strict_identity_policy_rejects_mid_stream_id_and_model_drift() {
+        let mut id_drift = decoder();
+        id_drift
+            .decode(
+                r#"{"id":"chat-1","model":"deepseek-chat","choices":[{"index":0,"delta":{"content":"a"}}]}"#,
+            )
+            .unwrap();
+        let error = id_drift
+            .decode(r#"{"id":"chat-2","choices":[{"index":0,"delta":{"content":"b"}}]}"#)
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Protocol);
+        assert!(error.message().contains("changed its response ID"));
+
+        let mut model_drift = decoder();
+        model_drift
+            .decode(
+                r#"{"id":"chat-1","model":"deepseek-chat","choices":[{"index":0,"delta":{"content":"a"}}]}"#,
+            )
+            .unwrap();
+        let error = model_drift
+            .decode(
+                r#"{"id":"chat-1","model":"other-model","choices":[{"index":0,"delta":{"content":"b"}}]}"#,
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Protocol);
+        assert!(error.message().contains("changed its model ID"));
+    }
+
+    #[test]
+    fn finish_reason_converges_cleanly_across_duplicate_and_upgraded_chunks() {
+        let mut upgraded_to_tool = decoder();
+        upgraded_to_tool
+            .decode(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}]},"finish_reason":"stop"}]}"#,
+            )
+            .unwrap();
+        upgraded_to_tool
+            .decode(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"tool_calls"}]}"#)
+            .unwrap();
+        let terminal = upgraded_to_tool.decode("[DONE]").unwrap();
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+            terminal.last()
+        else {
+            panic!("expected completed terminal");
+        };
+        assert_eq!(
+            response.termination(),
+            &LanguageTermination::Completed(LanguageCompletionReason::ToolCalls)
+        );
+
+        let mut upgraded_to_length = decoder();
+        upgraded_to_length
+            .decode(r#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}"#)
+            .unwrap();
+        upgraded_to_length
+            .decode(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"length"}]}"#)
+            .unwrap();
+        upgraded_to_length
+            .decode(r#"{"choices":[{"index":0,"delta":{},"finish_reason":"stop"}]}"#)
+            .unwrap();
+        let terminal = upgraded_to_length.decode("[DONE]").unwrap();
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+            terminal.last()
+        else {
+            panic!("expected completed terminal");
+        };
+        assert_eq!(
+            response.termination(),
+            &LanguageTermination::Incomplete(
+                siumai_core::LanguageIncompleteReason::MaxOutputTokens
+            )
+        );
+    }
+
+    #[test]
+    fn compatible_dialect_allows_clean_eof_after_finish_and_done_without_finish_reason() {
+        let scope = ProviderScope::new(ProviderId::new("compat").unwrap())
+            .with_platform(PlatformId::new("public-api").unwrap())
+            .with_protocol(ProtocolId::new("openai").unwrap())
+            .with_api_mode(ApiModeId::new("chat-completions").unwrap())
+            .with_replay_domain(ReplayDomain::custom(
+                ReplayDomainId::new("compat-relay-test").unwrap(),
+            ));
+
+        // 1. Clean EOF after finish_reason completes without [DONE].
+        let mut eof_decoder = ChatCompletionsStreamDecoder::new(
+            scope.clone(),
+            ModelId::new("compat-model").unwrap(),
+            ChatCompletionsDialect::openai_compatible(),
+        );
+        eof_decoder
+            .decode(r#"{"choices":[{"index":0,"delta":{"content":"hi"},"finish_reason":"stop"}]}"#)
+            .unwrap();
+        let terminal = eof_decoder.finish().unwrap();
+        assert!(matches!(
+            terminal.last(),
+            Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }))
+                if response.output_text().as_deref() == Some("hi")
+                    && response.termination()
+                        == &LanguageTermination::Completed(LanguageCompletionReason::Stop)
+        ));
+
+        // 2. [DONE] without finish_reason infers Stop for text.
+        let mut done_text = ChatCompletionsStreamDecoder::new(
+            scope.clone(),
+            ModelId::new("compat-model").unwrap(),
+            ChatCompletionsDialect::openai_compatible(),
+        );
+        done_text
+            .decode(r#"{"choices":[{"index":0,"delta":{"content":"hello"}}]}"#)
+            .unwrap();
+        let terminal = done_text.decode("[DONE]").unwrap();
+        assert!(matches!(
+            terminal.last(),
+            Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }))
+                if response.output_text().as_deref() == Some("hello")
+                    && response.termination()
+                        == &LanguageTermination::Completed(LanguageCompletionReason::Stop)
+        ));
+
+        // 3. [DONE] without finish_reason infers ToolCalls when tools were accumulated.
+        let mut done_tool = ChatCompletionsStreamDecoder::new(
+            scope.clone(),
+            ModelId::new("compat-model").unwrap(),
+            ChatCompletionsDialect::openai_compatible(),
+        );
+        done_tool
+            .decode(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"lookup","arguments":"{}"}}]}}]}"#,
+            )
+            .unwrap();
+        let terminal = done_tool.decode("[DONE]").unwrap();
+        assert!(matches!(
+            terminal.last(),
+            Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response }))
+                if response.termination()
+                    == &LanguageTermination::Completed(LanguageCompletionReason::ToolCalls)
+        ));
+
+        // 4. Clean EOF without finish_reason still returns UnexpectedEof.
+        let mut truncated = ChatCompletionsStreamDecoder::new(
+            scope,
+            ModelId::new("compat-model").unwrap(),
+            ChatCompletionsDialect::openai_compatible(),
+        );
+        truncated
+            .decode(r#"{"choices":[{"index":0,"delta":{"content":"partial"}}]}"#)
+            .unwrap();
+        assert_eq!(
+            truncated.finish().unwrap_err().kind(),
+            ErrorKind::UnexpectedEof
+        );
+    }
+
+    #[test]
+    fn rejects_ambiguous_parallel_tool_deltas_and_duplicate_tool_ids() {
+        let mut ambiguous = decoder();
+        ambiguous
+            .decode(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"a","arguments":"{"}},{"index":1,"id":"call-2","type":"function","function":{"name":"b","arguments":"{"}}]}}]}"#,
+            )
+            .unwrap();
+        let error = ambiguous
+            .decode(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"function":{"arguments":"}"}}]}}]}"#,
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Protocol);
+        assert!(error.message().contains("omitted index and identity"));
+
+        // Distinct complete index-less/id-less tool call with a name starts a new tool when all
+        // existing tools already have names.
+        let mut named_new = decoder();
+        named_new
+            .decode(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"","type":"function","function":{"name":"a","arguments":"{}"}},{"id":"","type":"function","function":{"name":"b","arguments":"{}"}}]}}]}"#,
+            )
+            .unwrap();
+        named_new
+            .decode(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"id":"","type":"function","function":{"name":"c","arguments":"{}"}}]},"finish_reason":"tool_calls"}]}"#,
+            )
+            .unwrap();
+        let terminal = named_new.decode("[DONE]").unwrap();
+        let Some(LanguageStreamEvent::Terminal(StreamTerminal::Completed { response })) =
+            terminal.last()
+        else {
+            panic!("expected completed terminal");
+        };
+        let names: Vec<_> = response
+            .content()
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::ToolCall(call) => Some(call.name()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(names, ["a", "b", "c"]);
+
+        // Duplicate non-empty tool call ID across distinct indices is rejected.
+        let mut duplicate = decoder();
+        duplicate
+            .decode(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":0,"id":"call-1","type":"function","function":{"name":"a","arguments":"{}"}}]}}]}"#,
+            )
+            .unwrap();
+        let error = duplicate
+            .decode(
+                r#"{"choices":[{"index":0,"delta":{"tool_calls":[{"index":1,"id":"call-1","type":"function","function":{"name":"b","arguments":"{}"}}]}}]}"#,
+            )
+            .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Protocol);
+        assert!(error.message().contains("duplicate tool call IDs"));
+    }
+
+    #[test]
+    fn incremental_logprobs_and_audio_byte_accounting_is_exact_and_atomic() {
+        let mut logprobs = None;
+        let mut logprobs_bytes = 0;
+        accumulate_logprobs(
+            &mut logprobs,
+            &mut logprobs_bytes,
+            serde_json::json!({"content": [{"token": "a", "logprob": -0.1}]}),
+        )
+        .unwrap();
+        assert_eq!(
+            logprobs_bytes,
+            serde_json::to_vec(logprobs.as_ref().unwrap())
+                .unwrap()
+                .len()
+        );
+        accumulate_logprobs(
+            &mut logprobs,
+            &mut logprobs_bytes,
+            serde_json::json!({"content": [{"token": "你", "logprob": -0.2}], "refusal": []}),
+        )
+        .unwrap();
+        assert_eq!(
+            logprobs_bytes,
+            serde_json::to_vec(logprobs.as_ref().unwrap())
+                .unwrap()
+                .len()
+        );
+        let before = logprobs.clone();
+        let before_bytes = logprobs_bytes;
+        let error = accumulate_logprobs(
+            &mut logprobs,
+            &mut logprobs_bytes,
+            serde_json::json!({"content": [{"token": "x".repeat(DEFAULT_OPAQUE_ITEM_LIMIT)}]}),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+        assert_eq!(logprobs, before);
+        assert_eq!(logprobs_bytes, before_bytes);
+
+        let mut audio = None;
+        let mut audio_bytes = 0;
+        accumulate_audio(
+            &mut audio,
+            &mut audio_bytes,
+            &serde_json::json!({"id": "aud_1", "data": "AA", "transcript": "你"}),
+        )
+        .unwrap();
+        assert_eq!(
+            audio_bytes,
+            serde_json::to_vec(audio.as_ref().unwrap()).unwrap().len()
+        );
+        accumulate_audio(
+            &mut audio,
+            &mut audio_bytes,
+            &serde_json::json!({"id": "aud_1", "data": "BB", "transcript": "\"好\"\n"}),
+        )
+        .unwrap();
+        assert_eq!(
+            audio_bytes,
+            serde_json::to_vec(audio.as_ref().unwrap()).unwrap().len()
+        );
+        let before_audio = audio.clone();
+        let before_audio_bytes = audio_bytes;
+        let error = accumulate_audio(
+            &mut audio,
+            &mut audio_bytes,
+            &serde_json::json!({"data": "A".repeat(DEFAULT_OPAQUE_ITEM_LIMIT)}),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::ResponseLimit);
+        assert_eq!(audio, before_audio);
+        assert_eq!(audio_bytes, before_audio_bytes);
     }
 }

@@ -1,8 +1,10 @@
 use std::collections::BTreeMap;
 use std::fmt;
+use std::io::Read as _;
 use std::sync::Arc;
 
 use async_trait::async_trait;
+use base64::{engine::general_purpose::STANDARD, read::DecoderReader};
 use serde::{Deserialize, Serialize};
 use siumai_core::{
     CallOptions, EmbeddingLimits, EmbeddingModel, EmbeddingRequest, EmbeddingResponse, Error,
@@ -463,23 +465,15 @@ fn image_data_length(data_url: &str) -> Option<usize> {
     let (media_type, data) = data_url
         .strip_prefix("data:image/")?
         .split_once(";base64,")?;
-    let raw = data.trim_end_matches('=');
-    let padding = data.len() - raw.len();
     if media_type.is_empty()
         || media_type.len() > 128
         || !media_type
             .bytes()
             .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'-' | b'.'))
-        || data.is_empty()
-        || data.len() % 4 != 0
-        || padding > 2
-        || !raw
-            .bytes()
-            .all(|byte| byte.is_ascii_alphanumeric() || matches!(byte, b'+' | b'/'))
     {
         return None;
     }
-    Some(data.len() / 4 * 3 - padding)
+    decoded_non_empty_base64_len(data, Some(MAX_EMBEDDING_IMAGE_BYTES))
 }
 
 impl CohereEmbeddingVectors {
@@ -516,7 +510,7 @@ impl CohereEmbeddingVectors {
                     }
                     let mut expected_width = None;
                     for vector in vectors {
-                        let Some(width) = decoded_non_empty_base64_len(vector) else {
+                        let Some(width) = decoded_non_empty_base64_len(vector, None) else {
                             return false;
                         };
                         if let Some(first) = expected_width {
@@ -540,48 +534,23 @@ impl CohereEmbeddingVectors {
     }
 }
 
-fn decoded_non_empty_base64_len(value: &str) -> Option<usize> {
-    let bytes = value.as_bytes();
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+fn decoded_non_empty_base64_len(value: &str, max_bytes: Option<usize>) -> Option<usize> {
+    if value.is_empty() {
         return None;
     }
-    fn decode_sextet(byte: u8) -> Option<u8> {
-        match byte {
-            b'A'..=b'Z' => Some(byte - b'A'),
-            b'a'..=b'z' => Some(byte - b'a' + 26),
-            b'0'..=b'9' => Some(byte - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
+    let mut reader = DecoderReader::new(value.as_bytes(), &STANDARD);
+    let mut buffer = [0_u8; 4096];
+    let mut decoded_len = 0_usize;
+    loop {
+        let count = reader.read(&mut buffer).ok()?;
+        if count == 0 {
+            break;
+        }
+        decoded_len = decoded_len.checked_add(count)?;
+        if max_bytes.is_some_and(|max| decoded_len > max) {
+            return None;
         }
     }
-    let last_chunk_start = bytes.len() - 4;
-    let mut padding = 0usize;
-    for (offset, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-        let is_last = offset * 4 == last_chunk_start;
-        let _a = decode_sextet(chunk[0])?;
-        let b = decode_sextet(chunk[1])?;
-        match (chunk[2], chunk[3]) {
-            (b'=', b'=') if is_last => {
-                if b & 0x0f != 0 {
-                    return None;
-                }
-                padding = 2;
-            }
-            (c, b'=') if is_last => {
-                let c = decode_sextet(c)?;
-                if c & 0x03 != 0 {
-                    return None;
-                }
-                padding = 1;
-            }
-            (c, d) => {
-                decode_sextet(c)?;
-                decode_sextet(d)?;
-            }
-        }
-    }
-    let decoded_len = (bytes.len() / 4).checked_mul(3)?.checked_sub(padding)?;
     (decoded_len > 0).then_some(decoded_len)
 }
 
@@ -744,5 +713,42 @@ mod tests {
                 .validate(&[CohereEmbeddingType::Base64], 2, None)
                 .is_ok()
         );
+    }
+
+    #[test]
+    fn canonical_base64_rejects_trailing_bits_on_image_and_embedding_paths() {
+        for invalid_b64 in ["AB==", "AAB=", "AA", "===="] {
+            let url = format!("data:image/png;base64,{invalid_b64}");
+            assert!(
+                image_data_length(&url).is_none(),
+                "image path must reject {invalid_b64}"
+            );
+            let input = [CohereEmbeddingInput::new([CohereEmbeddingPart::ImageUrl(
+                url,
+            )])];
+            assert_eq!(
+                encode_multimodal_inputs(&input)
+                    .err()
+                    .expect("expected invalid base64 error")
+                    .kind(),
+                ErrorKind::InvalidInput
+            );
+
+            let vectors = CohereEmbeddingVectors {
+                base64: Some(vec![invalid_b64.to_owned()]),
+                ..Default::default()
+            };
+            assert_eq!(
+                vectors
+                    .validate(&[CohereEmbeddingType::Base64], 1, None)
+                    .unwrap_err()
+                    .kind(),
+                ErrorKind::ProtocolViolation
+            );
+        }
+
+        assert_eq!(image_data_length("data:image/png;base64,AQID"), Some(3));
+        assert_eq!(decoded_non_empty_base64_len("AQID", Some(3)), Some(3));
+        assert_eq!(decoded_non_empty_base64_len("AQID", Some(2)), None);
     }
 }

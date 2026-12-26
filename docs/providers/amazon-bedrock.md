@@ -1,7 +1,6 @@
 # Amazon Bedrock Runtime
 
-Enable `aws-bedrock` in the facade for `bedrock`, `bedrock::embedding`, `bedrock::image`,
-`bedrock::image_edit`, and `bedrock::rerank`.
+Enable `aws-bedrock` in the facade for `bedrock`, `bedrock::embedding`, and `bedrock::rerank`.
 Use `Siumai::builder().aws_bedrock()` or `siumai::providers::aws_bedrock::BedrockProvider`
 for explicit configuration. The provider ID is `amazon-bedrock` on platform `aws`. Building
 a provider and binding model handles are network-free. Choose the region and model ID or
@@ -36,8 +35,6 @@ and response mapping, EventStream framing, and Rerank page boundaries.
 |---|---|---|---|---|
 | Language | `bedrock-converse` / `converse` | `Converse` for buffered output and `ConverseStream` for streaming, with inline and `s3://` image/video/document inputs (`BedrockS3SourceAnnotation`), auto-deduplicated document names, `ToolSpec::strict`, multimodal `ToolOutcome::Parts`, `BedrockCachePoint` checkpoints (`BedrockCacheTtl` 5m / 1h), and `BedrockConverseOptions`. | 2026-12-06 | [Converse API](https://docs.aws.amazon.com/bedrock/latest/userguide/conversation-inference.html), [prompt caching](https://docs.aws.amazon.com/bedrock/latest/userguide/prompt-caching.html) |
 | Embedding | `bedrock-invoke` / `invoke` | Text embeddings via `InvokeModel`. Titan Text Embeddings v1/v2 take one text per call. Cohere Embed v3/v4 accept batches of text. | 2026-12-06 | [Model parameters](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters.html), [Titan Text Embeddings](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-embed-text.html), [Cohere Embed v3](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v3.html), [Cohere Embed v4](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v4.html) |
-| Image | `bedrock-invoke` / `invoke` | Historical `TEXT_IMAGE` codec with PNG output and `BedrockImageOptions`. Live use requires a deployment that accepts this request shape. | 2026-12-06 | [InvokeModel](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html), [Titan Image request format](https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-image.html) |
-| Image Edit | `bedrock-invoke` / `invoke` | Inpainting and outpainting via `InvokeModel` (`bedrock::image_edit`). | 2026-12-10 | [InvokeModel](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_runtime_InvokeModel.html) |
 | Rerank | `bedrock-agent-runtime-rerank` / `rerank` | `POST /rerank` on the regional `bedrock-agent-runtime` endpoint. Ranks inline text candidates against a text query. | 2026-12-07 | [Rerank API](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_agent-runtime_Rerank.html), [Rerank models](https://docs.aws.amazon.com/bedrock/latest/userguide/rerank-supported.html) |
 
 ## Claude and Nova on Converse
@@ -86,11 +83,3 @@ The portable `RerankModel` returns one response. For pagination, use
 `BedrockRerankOptions::next_token` with `CallOptions::with_provider_options_for` for the next
 page using the same model and request. The request accepts up to 1,000 candidates, with up to
 32,000 characters in the query and each candidate. [Rerank API](https://docs.aws.amazon.com/bedrock/latest/APIReference/API_agent-runtime_Rerank.html)
-
-## Historical image codec
-
-AWS retired Nova Canvas on 2026-09-30. Titan Image Generator G1 v2 reached end of life on
-2026-06-30. The image codec and offline fixtures retain these historical contracts. For live
-inference, verify the model, API mode, and region with AWS.
-[Nova Canvas model card](https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-nova-canvas.html) ·
-[AWS Bedrock model lifecycle notes](https://github.com/aws/agent-toolkit-for-aws/blob/main/plugins/aws-startup-advisor/skills/bedrock-migration-assessment/references/vendored/ai/ai-model-lifecycle.md#L123-L127)

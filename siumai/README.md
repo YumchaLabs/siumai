@@ -50,8 +50,8 @@ character, with optional pacing.
 |---|---|---|
 | Language | `generate_text`, `stream_text`, `generate_object`, `stream_object` | `openai`, `anthropic`, `google` / `gemini`, `vertex_gemini`, `bedrock`, `ollama`, `lmstudio`, `vllm`, `openrouter`, `azure_openai`, `mistral`, `together`, `fireworks`, `perplexity`, `cerebras`, `deepinfra`, `siliconflow`, `nvidia`, `deepseek`, `groq`, `xai`, `alibaba`, `moonshotai`, `volcengine`, `minimax`, `cohere` |
 | Embedding | `embed_text`, `embed_many`, `cosine_similarity` | `openai::embedding`, `google::embedding` / `gemini::embedding`, `vertex_gemini::embedding`, `bedrock::embedding`, `azure_openai::embedding`, `mistral::embedding`, `perplexity::embedding`, `alibaba::embedding`, `cohere::embedding` |
-| Image | `generate_image` | `openai::image`, `google::image` / `gemini::image`, `vertex_gemini::image`, `bedrock::image`, `azure_openai::image`, `volcengine::image`, `xai::image`, `minimax::image` |
-| Image Edit | `edit_image` | `openai::image_edit`, `bedrock::image_edit` |
+| Image | `generate_image` | `openai::image`, `google::image` / `gemini::image`, `vertex_gemini::image`, `azure_openai::image`, `volcengine::image`, `xai::image`, `minimax::image` |
+| Image Edit | `edit_image` | `openai::image_edit` |
 | Speech | `generate_speech` | `openai::speech`, `google::speech` / `gemini::speech`, `azure_openai::speech`, `groq::speech`, `deepgram::speech`, `elevenlabs::speech`, `xai::speech`, `minimax::speech` |
 | Transcription | `transcribe` | `openai::transcription`, `azure_openai::transcription`, `mistral::transcription`, `groq::transcription`, `cohere::transcription`, `deepgram::transcription`, `elevenlabs::transcription`, `xai::transcription` |
 | Rerank | `rerank` | `bedrock::rerank`, `cohere::rerank` |

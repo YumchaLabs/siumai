@@ -1,8 +1,10 @@
 //! OpenAI portable `/v1/images/edits` implementation.
 
+use std::io::Read as _;
 use std::{fmt, sync::Arc};
 
 use async_trait::async_trait;
+use base64::{Engine as _, engine::general_purpose::STANDARD, read::DecoderReader};
 use http::Method;
 use http::header::{ACCEPT, CONTENT_TYPE, HeaderValue};
 use serde::{Deserialize, Serialize};
@@ -671,7 +673,11 @@ fn json_image_ref(
             HeaderValue::from_str(&input.media_type).map_err(|source| {
                 Error::invalid_input("OpenAI image media type is invalid").with_source(source)
             })?;
-            format!("data:{};base64,{}", input.media_type, encode_base64(bytes))
+            format!(
+                "data:{};base64,{}",
+                input.media_type,
+                STANDARD.encode(bytes)
+            )
         }
         _ => {
             return Err(Error::invalid_input(
@@ -745,82 +751,19 @@ fn is_valid_image_mime_type(mime: &str) -> bool {
 }
 
 fn is_valid_non_empty_base64(value: &str) -> bool {
-    let bytes = value.as_bytes();
-    if bytes.is_empty() || !bytes.len().is_multiple_of(4) {
+    if value.is_empty() {
         return false;
     }
-    fn decode_sextet(byte: u8) -> Option<u8> {
-        match byte {
-            b'A'..=b'Z' => Some(byte - b'A'),
-            b'a'..=b'z' => Some(byte - b'a' + 26),
-            b'0'..=b'9' => Some(byte - b'0' + 52),
-            b'+' => Some(62),
-            b'/' => Some(63),
-            _ => None,
+    let mut reader = DecoderReader::new(value.as_bytes(), &STANDARD);
+    let mut buffer = [0u8; 4096];
+    let mut total_decoded = 0usize;
+    loop {
+        match reader.read(&mut buffer) {
+            Ok(0) => return total_decoded > 0,
+            Ok(count) => total_decoded = total_decoded.saturating_add(count),
+            Err(_) => return false,
         }
     }
-    let last_chunk_start = bytes.len() - 4;
-    for (offset, chunk) in bytes.as_chunks::<4>().0.iter().enumerate() {
-        let is_last = offset * 4 == last_chunk_start;
-        if decode_sextet(chunk[0]).is_none() {
-            return false;
-        }
-        let Some(b) = decode_sextet(chunk[1]) else {
-            return false;
-        };
-        match (chunk[2], chunk[3]) {
-            (b'=', b'=') if is_last => {
-                if b & 0x0f != 0 {
-                    return false;
-                }
-            }
-            (c, b'=') if is_last => {
-                let Some(c) = decode_sextet(c) else {
-                    return false;
-                };
-                if c & 0x03 != 0 {
-                    return false;
-                }
-            }
-            (c, d) => {
-                if decode_sextet(c).is_none() || decode_sextet(d).is_none() {
-                    return false;
-                }
-            }
-        }
-    }
-    true
-}
-
-fn encode_base64(bytes: &[u8]) -> String {
-    const TABLE: &[u8; 64] = b"ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789+/";
-    let mut encoded = String::with_capacity(bytes.len().div_ceil(3) * 4);
-    let (chunks, remainder) = bytes.as_chunks::<3>();
-    for chunk in chunks {
-        let triple = ((chunk[0] as u32) << 16) | ((chunk[1] as u32) << 8) | (chunk[2] as u32);
-        encoded.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-        encoded.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-        encoded.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-        encoded.push(TABLE[(triple & 0x3f) as usize] as char);
-    }
-    match remainder {
-        [a] => {
-            let triple = (*a as u32) << 16;
-            encoded.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-            encoded.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-            encoded.push('=');
-            encoded.push('=');
-        }
-        [a, b] => {
-            let triple = ((*a as u32) << 16) | ((*b as u32) << 8);
-            encoded.push(TABLE[((triple >> 18) & 0x3f) as usize] as char);
-            encoded.push(TABLE[((triple >> 12) & 0x3f) as usize] as char);
-            encoded.push(TABLE[((triple >> 6) & 0x3f) as usize] as char);
-            encoded.push('=');
-        }
-        _ => {}
-    }
-    encoded
 }
 
 fn parse_output_format(value: &str) -> Result<OpenAiImageOutputFormat, Error> {
@@ -890,6 +833,40 @@ mod tests {
         let valid_https =
             ImageEditInput::from_url("image/png", "https://example.com/image.png").unwrap();
         assert!(json_image_ref(&valid_https, None).is_ok());
+
+        for invalid in [
+            "AB==",     // non-canonical trailing bits with == padding
+            "AAB=",     // non-canonical trailing bits with = padding
+            "AA",       // missing padding
+            "AAA",      // missing padding
+            "====",     // padding only
+            "AA==AAAA", // padding before final chunk
+        ] {
+            let input =
+                ImageEditInput::from_url("image/png", format!("data:image/png;base64,{invalid}"))
+                    .unwrap();
+            assert!(
+                json_image_ref(&input, None).is_err(),
+                "expected invalid base64 to fail: {invalid}"
+            );
+        }
+
+        for valid in ["AA==", "AAA=", "AAAA", "AQIDBA=="] {
+            let input =
+                ImageEditInput::from_url("image/png", format!("data:image/png;base64,{valid}"))
+                    .unwrap();
+            assert!(
+                json_image_ref(&input, None).is_ok(),
+                "expected valid base64 to succeed: {valid}"
+            );
+        }
+
+        let bytes_ref = json_image_ref(
+            &ImageEditInput::from_bytes("image/png", vec![1, 2, 3, 4]).unwrap(),
+            None,
+        )
+        .unwrap();
+        assert_eq!(bytes_ref["image_url"], "data:image/png;base64,AQIDBA==");
     }
 
     #[test]

@@ -182,14 +182,14 @@ fn decode_message(
             reason: Some(reason),
         });
     }
-    let mut used_call_ids: BTreeSet<String> = message
-        .tool_calls
-        .iter()
-        .filter_map(|call| {
-            let trimmed = call.id.trim();
-            (!trimmed.is_empty()).then(|| call.id.clone())
-        })
-        .collect();
+    let mut used_call_ids = BTreeSet::new();
+    for call in &message.tool_calls {
+        if !call.id.trim().is_empty() && !used_call_ids.insert(call.id.clone()) {
+            return Err(protocol_error(
+                "Chat Completions response contained duplicate tool call IDs",
+            ));
+        }
+    }
     for (index, call) in message.tool_calls.into_iter().enumerate() {
         let extra_content = call.extra_content.clone();
         if let Some(decoded_call) = decode_tool_call(call, index, &mut used_call_ids, termination)?
@@ -660,7 +660,10 @@ pub(crate) fn parse_model(
     response_model: Option<&str>,
     requested_model: &ModelId,
 ) -> Result<ModelId, Error> {
-    match response_model.filter(|value| !value.is_empty()) {
+    match response_model
+        .map(str::trim)
+        .filter(|value| !value.is_empty())
+    {
         Some(value) => ModelId::new(value).map_err(|source| {
             Error::new(
                 ErrorKind::Protocol,
@@ -681,13 +684,12 @@ pub(crate) fn merge_response_metadata(
             continue;
         }
         if matches!(key.as_str(), "service_tier" | "system_fingerprint")
-            && current
-                .get(&key)
-                .is_some_and(|existing| !existing.is_null() && existing != &value)
+            && value.as_str().is_some_and(|text| text.trim().is_empty())
+            && current.get(&key).is_some_and(|existing| {
+                !existing.is_null() && existing.as_str().is_none_or(|text| !text.trim().is_empty())
+            })
         {
-            return Err(protocol_error(
-                "Chat Completions stream changed stable response metadata",
-            ));
+            continue;
         }
         current.insert(key, value);
     }
@@ -1393,5 +1395,151 @@ mod tests {
             response.provider_metadata()["openai"]["audio"]["id"],
             "audio_1"
         );
+    }
+
+    #[test]
+    fn rejects_duplicate_non_empty_tool_call_ids_while_synthesizing_empty_ones() {
+        let model = ModelId::new("test-model").unwrap();
+        let duplicate = serde_json::to_vec(&serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"id": "call_dup", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                        {"id": "call_dup", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }))
+        .unwrap();
+        let error = decode_response(
+            &scope(),
+            &model,
+            &duplicate,
+            &ChatCompletionsDialect::generic(),
+        )
+        .unwrap_err();
+        assert_eq!(error.kind(), ErrorKind::Protocol);
+        assert!(error.message().contains("duplicate tool call IDs"));
+
+        let empty_ids = serde_json::to_vec(&serde_json::json!({
+            "choices": [{
+                "index": 0,
+                "message": {
+                    "role": "assistant",
+                    "tool_calls": [
+                        {"id": "", "type": "function", "function": {"name": "a", "arguments": "{}"}},
+                        {"id": "", "type": "function", "function": {"name": "b", "arguments": "{}"}}
+                    ]
+                },
+                "finish_reason": "tool_calls"
+            }]
+        }))
+        .unwrap();
+        let response = decode_response(
+            &scope(),
+            &model,
+            &empty_ids,
+            &ChatCompletionsDialect::generic(),
+        )
+        .unwrap();
+        let ids: Vec<_> = response
+            .content()
+            .iter()
+            .filter_map(|part| match part {
+                ContentPart::ToolCall(call) => Some(call.id()),
+                _ => None,
+            })
+            .collect();
+        assert_eq!(ids, ["call_0", "call_1"]);
+    }
+
+    #[test]
+    fn choice_index_defaults_when_omitted_or_null_and_model_trims_whitespace() {
+        let fallback = ModelId::new("fallback-model").unwrap();
+        for (choice, raw_model, expected_model) in [
+            (
+                serde_json::json!({"message": {"content": "ok"}, "finish_reason": "stop"}),
+                Some("  gpt-5.6-sol  "),
+                "gpt-5.6-sol",
+            ),
+            (
+                serde_json::json!({"index": null, "message": {"content": "ok"}, "finish_reason": "stop"}),
+                Some("   "),
+                "fallback-model",
+            ),
+        ] {
+            let body = serde_json::to_vec(&serde_json::json!({
+                "model": raw_model,
+                "choices": [choice]
+            }))
+            .unwrap();
+            let response = decode_response(
+                &scope(),
+                &fallback,
+                &body,
+                &ChatCompletionsDialect::generic(),
+            )
+            .unwrap();
+            assert_eq!(response.model().unwrap().as_str(), expected_model);
+        }
+
+        let nonzero = serde_json::to_vec(&serde_json::json!({
+            "choices": [{"index": 1, "message": {"content": "ok"}, "finish_reason": "stop"}]
+        }))
+        .unwrap();
+        assert_eq!(
+            decode_response(
+                &scope(),
+                &fallback,
+                &nonzero,
+                &ChatCompletionsDialect::generic(),
+            )
+            .unwrap_err()
+            .kind(),
+            ErrorKind::Protocol
+        );
+    }
+
+    #[test]
+    fn merge_response_metadata_tolerates_drift_and_skips_empty_overwrites() {
+        let mut metadata = BTreeMap::new();
+        merge_response_metadata(
+            &mut metadata,
+            BTreeMap::from([
+                ("service_tier".to_string(), Value::String("default".into())),
+                (
+                    "system_fingerprint".to_string(),
+                    Value::String("fp_1".into()),
+                ),
+            ]),
+        )
+        .unwrap();
+        merge_response_metadata(
+            &mut metadata,
+            BTreeMap::from([
+                ("service_tier".to_string(), Value::String(String::new())),
+                ("system_fingerprint".to_string(), Value::Null),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(metadata["service_tier"], "default");
+        assert_eq!(metadata["system_fingerprint"], "fp_1");
+
+        merge_response_metadata(
+            &mut metadata,
+            BTreeMap::from([
+                ("service_tier".to_string(), Value::String("priority".into())),
+                (
+                    "system_fingerprint".to_string(),
+                    Value::String("fp_2".into()),
+                ),
+            ]),
+        )
+        .unwrap();
+        assert_eq!(metadata["service_tier"], "priority");
+        assert_eq!(metadata["system_fingerprint"], "fp_2");
     }
 }

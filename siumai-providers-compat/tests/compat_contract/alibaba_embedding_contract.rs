@@ -139,7 +139,7 @@ fn default_registration_keeps_language_and_embedding_bindings_distinct() {
 }
 
 #[test]
-fn embedding_support_evidence_is_verified_only_for_the_provider_owned_endpoint() {
+fn embedding_support_manifest_remains_generic_for_caller_endpoints() {
     let caller_declared_origin = OfficialOrigin::new("https://workspace-id.example.com").unwrap();
     let caller_declared_endpoint = EndpointConfig::official(
         "https://workspace-id.example.com/api/v1",
@@ -155,7 +155,8 @@ fn embedding_support_evidence_is_verified_only_for_the_provider_owned_endpoint()
             .support_manifest()
             .profiles()
             .iter()
-            .any(|profile| profile.generic_claim().is_some())
+            .all(|profile| profile.generic_claim().is_some()
+                && profile.verified_claims().is_none())
     );
     assert_eq!(
         custom
@@ -166,16 +167,29 @@ fn embedding_support_evidence_is_verified_only_for_the_provider_owned_endpoint()
         Some("custom-endpoint")
     );
 
-    let legacy = AlibabaProvider::builder(AlibabaCredential::unauthenticated())
-        .with_legacy_singapore_embedding()
+    let workspace = AlibabaWorkspaceEndpoint::public_origin(
+        "https://workspace-id.ap-southeast-1.maas.aliyuncs.com",
+    )
+    .unwrap();
+    let workspace_provider = AlibabaProvider::builder(AlibabaCredential::unauthenticated())
+        .with_embedding_workspace(&workspace)
         .build()
         .unwrap();
     assert!(
-        legacy
+        workspace_provider
             .support_manifest()
             .profiles()
             .iter()
-            .any(|profile| profile.verified_claims().is_some())
+            .all(|profile| profile.generic_claim().is_some()
+                && profile.verified_claims().is_none())
+    );
+    assert_eq!(
+        workspace_provider
+            .embedding("text-embedding-v4")
+            .unwrap()
+            .descriptor()
+            .platform(),
+        Some("custom-endpoint")
     );
 }
 

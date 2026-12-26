@@ -11,7 +11,7 @@ use siumai_transport::RequestHeaders;
 
 use crate::extension::v1::{ChatCodecPolicy, PreparedChatCall};
 
-use super::super::chat::{apply_raw_chat_options, decode_options, encode_options, invalid_option};
+use super::super::chat::{apply_raw_chat_options, decode_options, encode_options};
 
 /// Per-call Mistral chat controls. Bind these with `CallOptions::with_provider_options_for`.
 #[derive(Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
@@ -19,12 +19,6 @@ use super::super::chat::{apply_raw_chat_options, decode_options, encode_options,
 pub struct MistralOptions {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub safe_prompt: Option<bool>,
-    /// Reserved for clients sharing legacy document settings. The current Chat API rejects this option locally.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub document_image_limit: Option<u32>,
-    /// Reserved for clients sharing legacy document settings. The current Chat API rejects this option locally.
-    #[serde(skip_serializing_if = "Option::is_none")]
-    pub document_page_limit: Option<u32>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub parallel_tool_calls: Option<bool>,
     /// Override the strictness of the structured output schema in the language request.
@@ -57,17 +51,6 @@ impl TypedProviderOptions for MistralOptions {
     const API_MODE: Option<&'static str> = Some(API_MODE_ID);
 
     fn validate(&self) -> Result<(), ProviderOptionError> {
-        for (field, limit) in [
-            ("document_image_limit", self.document_image_limit),
-            ("document_page_limit", self.document_page_limit),
-        ] {
-            if limit.is_some() {
-                return Err(invalid_option(
-                    field,
-                    "the current Mistral Chat API does not document this field",
-                ));
-            }
-        }
         Ok(())
     }
 }

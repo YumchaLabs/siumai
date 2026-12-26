@@ -231,6 +231,10 @@ impl SseStreamDecoder for ResponsesSseDecoder {
     }
 
     fn decode(&mut self, data: &str) -> Result<Vec<Self::Event>, Error> {
+        if data.trim().is_empty() {
+            self.inner.decode(data)?;
+            return Ok(Vec::new());
+        }
         let decoded = self.inner.decode_native(data)?;
         let (native, mut portable_events, replay_status) = decoded.into_parts();
         validate_portable_terminal_order(&portable_events)?;

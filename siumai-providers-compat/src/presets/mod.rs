@@ -194,11 +194,9 @@ pub use openrouter::{
 };
 #[cfg(feature = "perplexity")]
 pub use perplexity::{
-    PerplexityAgentOptions, PerplexityAgentReasoning, PerplexityApiMode,
-    PerplexityEmbeddingEncodingFormat, PerplexityEmbeddingModel, PerplexityEmbeddingOptions,
-    PerplexityLanguageModel, PerplexityOptions, PerplexityProvider, PerplexityProviderBuilder,
-    PerplexitySearchContextSize, PerplexitySearchMode, PerplexitySearchRecency,
-    PerplexityUserLocation, PerplexityWebSearchOptions,
+    PerplexityAgentOptions, PerplexityAgentReasoning, PerplexityEmbeddingEncodingFormat,
+    PerplexityEmbeddingModel, PerplexityEmbeddingOptions, PerplexityLanguageModel,
+    PerplexityProvider, PerplexityProviderBuilder,
 };
 #[cfg(feature = "siliconflow")]
 pub use siliconflow::{SiliconFlowProvider, SiliconFlowProviderBuilder};

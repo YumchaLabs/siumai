@@ -7,34 +7,22 @@ use crate::anthropic_compatible::{
     AnthropicCompatibleConfigError, AnthropicCompatibleProfile, MessagesCallOptions,
     MessagesRequestPolicy, MessagesRequestRequirements,
 };
-use crate::internal::compat_delegate::chat_and_responses_profile;
 use crate::internal::language_codec::{
     apply_raw_chat_body_overlay, apply_raw_responses_body_overlay, chat_call, encode_native_tools,
     has_unverified_messages_options, invalid, option_header, parse_options,
     project_typed_reasoning, responses_call,
 };
-use crate::internal::support::chat_and_responses_scopes;
 use crate::openai_compatible::extension::v1::{
     ChatCodecPolicy, PreparedChatCall, PreparedResponsesCall, ResponsesCodecPolicy,
 };
 use crate::openai_compatible::{OpenAiCompatibleConfigError, OpenAiCompatibleProfile};
 use http::header::{HeaderName, HeaderValue};
-use jiff::civil::Date;
 use serde_json::Value;
-use siumai_compat_core::support::{
-    model_profile, protocol_evidence, scope as support_scope,
-    verified_profile as build_verified_profile,
-};
 use siumai_core::{
-    ApiStability, CatalogError, Error, ErrorKind, InvalidId, LanguageRequest, Message,
-    ModelCatalog, ModelFamily, ModelId, ModelLifecycle, ModelOperation, PlatformId, ProfileError,
-    ProfileId, ProviderId, ProviderScope, ReasoningEffort, ReplayDomain, SupportScope,
-    VerificationDate, VerifiedFidelity,
+    CatalogError, Error, ErrorKind, InvalidId, LanguageRequest, Message, ModelId, PlatformId,
+    ProfileError, ProfileId, ProviderId, ProviderScope, ReasoningEffort, ReplayDomain,
 };
-use siumai_protocol_anthropic::messages::{
-    API_MODE_ID as MESSAGES_API_MODE_ID, CacheControlWireStyle, MessagesEncodingRules,
-    PROTOCOL_ID as MESSAGES_PROTOCOL_ID,
-};
+use siumai_protocol_anthropic::messages::{CacheControlWireStyle, MessagesEncodingRules};
 use siumai_protocol_openai::PromptCacheAnnotationResolver;
 use siumai_protocol_openai::chat_completions::{
     ChatCompletionsAudioInput, ChatCompletionsDialect, DialectError, MaxOutputTokensField,
@@ -57,16 +45,11 @@ use crate::alibaba::options::{
 
 pub const PROVIDER_ID: &str = "alibaba";
 pub const PLATFORM_ID: &str = "alibaba-model-studio";
-pub const LEGACY_SINGAPORE_LANGUAGE_BASE_URL: &str =
-    "https://dashscope-intl.aliyuncs.com/compatible-mode/v1";
-pub const LEGACY_SINGAPORE_MESSAGES_BASE_URL: &str =
-    "https://dashscope-intl.aliyuncs.com/apps/anthropic";
 pub const CHAT_SOURCE: &str =
     "https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-chat-completions";
 pub const RESPONSES_SOURCE: &str =
     "https://www.alibabacloud.com/help/en/model-studio/qwen-api-via-openai-responses";
 pub const VERIFIED_ON: &str = "2026-12-07";
-const RESPONSES_VERIFIED_ON: &str = "2026-12-07";
 pub const MESSAGES_SOURCE: &str =
     "https://www.alibabacloud.com/help/en/model-studio/anthropic-api-messages";
 pub const MESSAGES_VERIFIED_ON: &str = "2026-12-07";
@@ -75,48 +58,18 @@ pub(crate) const MESSAGES_API_VERSION: &str = "2023-06-01";
 
 pub(crate) fn messages_profile(
     endpoint: EndpointConfig,
-    verified_endpoint: bool,
     replay_domain: ReplayDomain,
 ) -> Result<AnthropicCompatibleProfile, AlibabaProfileError> {
     let provider = ProviderId::new(PROVIDER_ID)?;
     let platform = PlatformId::new(PLATFORM_ID)?;
-    let scope = support_scope(
-        provider.clone(),
-        platform.clone(),
-        ModelFamily::Language,
-        MESSAGES_PROTOCOL_ID,
-        MESSAGES_API_MODE_ID,
+    let profile = AnthropicCompatibleProfile::custom(
+        ProfileId::new("alibaba-messages")?,
+        provider,
+        platform,
+        endpoint,
+        replay_domain,
+        MESSAGES_API_VERSION,
     )?;
-    let profile = if verified_endpoint {
-        let verified_at = VerificationDate::new(
-            Date::strptime("%Y-%m-%d", MESSAGES_VERIFIED_ON)
-                .map_err(|_| AlibabaProfileError::InvalidVerificationDate)?,
-        );
-        let evidence = protocol_evidence::<AlibabaProfileError>(
-            MESSAGES_SOURCE,
-            verified_at,
-            "alibaba-anthropic-messages-2026-12",
-        )?;
-        let catalog = language_catalog(&scope, &evidence)?;
-        let provider_profile = build_verified_profile(
-            ProfileId::new("alibaba-messages")?,
-            VerifiedFidelity::Compatible,
-            ApiStability::Stable,
-            [(scope, evidence)],
-            ModelCatalog::new(catalog)?,
-        )?;
-        AnthropicCompatibleProfile::verified(provider_profile, endpoint, MESSAGES_API_VERSION)?
-            .with_replay_domain(replay_domain)?
-    } else {
-        AnthropicCompatibleProfile::custom(
-            ProfileId::new("alibaba-messages")?,
-            provider,
-            platform,
-            endpoint,
-            replay_domain,
-            MESSAGES_API_VERSION,
-        )?
-    };
     Ok(profile
         .with_messages_target("v1/messages")?
         .with_annotation_resolver(Arc::new(AlibabaAnnotationResolver))
@@ -150,7 +103,6 @@ impl MessagesRequestPolicy for AlibabaMessagesPolicy {
 
 pub(crate) fn profile(
     endpoint: EndpointConfig,
-    verified_endpoint: bool,
     replay_domain: ReplayDomain,
 ) -> Result<OpenAiCompatibleProfile, AlibabaProfileError> {
     let provider = ProviderId::new(PROVIDER_ID)?;
@@ -166,12 +118,11 @@ pub(crate) fn profile(
         .with_cache_write_tokens_field(cache_write)
         .with_max_output_tokens_field(MaxOutputTokensField::MaxCompletionTokens);
 
-    let profile = chat_and_responses_profile(
+    let profile = OpenAiCompatibleProfile::custom_chat_and_responses(
         provider,
         endpoint,
         replay_domain,
         dialect,
-        verified_endpoint.then_some(verified_profile),
     )?;
 
     Ok(profile
@@ -179,93 +130,6 @@ pub(crate) fn profile(
         .with_chat_codec_policy(Arc::new(AlibabaChatCodecPolicy))
         .with_responses_codec_policy(Arc::new(AlibabaResponsesCodecPolicy))
         .with_responses_wire_dialect(ResponsesWireDialect::openai()))
-}
-
-fn verified_profile(
-    provider: ProviderId,
-) -> Result<siumai_core::ProviderProfile, AlibabaProfileError> {
-    let platform = PlatformId::new(PLATFORM_ID)?;
-    let (chat_scope, responses_scope) = chat_and_responses_scopes(provider, platform)?;
-    let verified_at = VerificationDate::new(
-        Date::strptime("%Y-%m-%d", VERIFIED_ON)
-            .map_err(|_| AlibabaProfileError::InvalidVerificationDate)?,
-    );
-    let chat_evidence = protocol_evidence::<AlibabaProfileError>(
-        CHAT_SOURCE,
-        verified_at,
-        "alibaba-openai-chat-2026-12",
-    )?;
-    let responses_evidence = protocol_evidence::<AlibabaProfileError>(
-        RESPONSES_SOURCE,
-        VerificationDate::new(
-            Date::strptime("%Y-%m-%d", RESPONSES_VERIFIED_ON)
-                .map_err(|_| AlibabaProfileError::InvalidVerificationDate)?,
-        ),
-        "alibaba-openai-responses-2026-12",
-    )?;
-    let mut catalog = language_catalog(&chat_scope, &chat_evidence)?;
-    catalog.extend(language_catalog(&responses_scope, &responses_evidence)?);
-    Ok(build_verified_profile(
-        ProfileId::new(PROVIDER_ID)?,
-        VerifiedFidelity::Compatible,
-        ApiStability::Stable,
-        [
-            (chat_scope, chat_evidence),
-            (responses_scope, responses_evidence),
-        ],
-        ModelCatalog::new(catalog)?,
-    )?)
-}
-
-fn language_catalog(
-    scope: &SupportScope,
-    evidence: &siumai_core::VerificationEvidence,
-) -> Result<Vec<siumai_core::ModelProfile>, AlibabaProfileError> {
-    let lifecycle_evidence = protocol_evidence::<AlibabaProfileError>(
-        models::MODEL_LIFECYCLE_SOURCE,
-        VerificationDate::new(
-            Date::strptime("%Y-%m-%d", models::MODEL_VERIFIED_ON)
-                .map_err(|_| AlibabaProfileError::InvalidVerificationDate)?,
-        ),
-        "alibaba-model-lifecycle-2026-12",
-    )?;
-    let mut catalog = Vec::new();
-    for model in models::CURRENT_LANGUAGE {
-        catalog.push(model_profile::<AlibabaProfileError>(
-            model,
-            scope,
-            [ModelOperation::Generate, ModelOperation::Stream],
-            ModelLifecycle::Active,
-            evidence.clone(),
-        )?);
-    }
-    for (model, lifecycle) in [
-        (
-            models::QWEN_PLUS,
-            ModelLifecycle::Deprecated { replacement: None },
-        ),
-        (
-            models::QWEN_FLASH,
-            ModelLifecycle::Deprecated { replacement: None },
-        ),
-        (
-            models::QWEN3_MAX,
-            ModelLifecycle::Retired { replacement: None },
-        ),
-        (
-            models::QWEN_MAX,
-            ModelLifecycle::Deprecated { replacement: None },
-        ),
-    ] {
-        catalog.push(model_profile::<AlibabaProfileError>(
-            model,
-            scope,
-            [ModelOperation::Generate, ModelOperation::Stream],
-            lifecycle,
-            lifecycle_evidence.clone(),
-        )?);
-    }
-    Ok(catalog)
 }
 
 #[derive(Debug, ThisError)]

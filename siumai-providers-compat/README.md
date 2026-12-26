@@ -65,8 +65,8 @@ Cloud presets use `from_env()` or `with_api_key(...)`. All 13 preset builders ex
 
 - `with_endpoint(...)` (accepting `EndpointConfig`, or `AzureEndpoint` on Azure) for LAN, Docker,
   Tailscale, or internal HTTPS gateways;
-- `with_chat_dialect(ChatCompletionsDialect)` to customize wire compatibility (such as reasoning
-  fields, token accounting, or strict OpenAI baseline handling);
+- `with_chat_dialect(ChatCompletionsDialect)` on Chat Completions presets to customize wire
+  compatibility (such as reasoning fields, token accounting, or strict OpenAI baseline handling);
 - `with_http_transport_settings(ProviderHttpTransportSettings)` before `build()`, including on
   builders created with `from_env()`.
 
@@ -83,13 +83,11 @@ Cloud presets use `from_env()` or `with_api_key(...)`. All 13 preset builders ex
   resource models rather than deployment names). A legacy `/openai/deployments/{deployment}` base
   fixes that deployment, defaults to `api-version=2024-10-21`, and enables Speech when `api-version`
   is `2025-04-01` or later.
-- **Perplexity**: defaults to `PerplexityApiMode::Agent` (`POST /v1/agent`, supporting
-  `PerplexityAgentOptions`, built-in Agent presets `fast`/`low`/`medium`/`high`/`xhigh`, buffered
-  and streaming citations, and `CallOptions::with_tools_disabled(true)`). Callers needing legacy
-  Sonar compatibility can select `PerplexityProvider::builder().with_api_mode(PerplexityApiMode::Sonar)`
-  or `provider.sonar(model)` (`POST /v1/sonar`, where general tool suppression is unavailable; use
-  `PerplexityOptions::disable_search`). `PerplexityProvider::embedding` (`POST /v1/embeddings`)
-  supports quantized embeddings (`Base64Int8` default or `Base64Binary`, up to 512 inputs).
+- **Perplexity**: targets the Agent API (`POST /v1/agent`, supporting `PerplexityAgentOptions`,
+  `PerplexityAgentReasoning`, built-in Agent presets `fast`/`low`/`medium`/`high`/`xhigh`, buffered
+  and streaming citations, and `CallOptions::with_tools_disabled(true)`).
+  `PerplexityProvider::embedding` (`POST /v1/embeddings`) supports quantized embeddings
+  (`Base64Int8` default or `Base64Binary`, up to 512 inputs).
 - **OpenRouter**: configures replayable `reasoning_details` by default, attribution headers via
   `with_site_url` / `with_app_name`, typed provider routing, transforms, and up to 16 fallback
   models (`OpenRouterOptions`). `CallOptions::with_tools_disabled(true)` drops request-level
@@ -108,7 +106,7 @@ Cloud presets use `from_env()` or `with_api_key(...)`. All 13 preset builders ex
 | `mistral` | `MISTRAL_API_KEY` | `https://api.mistral.ai/v1` | [Mistral Chat API](https://docs.mistral.ai/api/endpoint/chat) |
 | `together` | `TOGETHER_API_KEY` | `https://api.together.ai/v1` | [Together serverless inference](https://www.together.ai/serverless-inference), [Chat API](https://docs.together.ai/reference/chat-completions) |
 | `fireworks` | `FIREWORKS_API_KEY` | `https://api.fireworks.ai/inference/v1` | [Fireworks Chat API](https://docs.fireworks.ai/api-reference/post-chatcompletions) |
-| `perplexity` | `PERPLEXITY_API_KEY` | `https://api.perplexity.ai` (`/v1/agent` default, `/v1/sonar`, `/v1/embeddings`) | [Perplexity Agent API](https://docs.perplexity.ai/docs/agent-api/overview), [Sonar migration](https://docs.perplexity.ai/docs/agent-api/migrate-from-sonar/overview) |
+| `perplexity` | `PERPLEXITY_API_KEY` | `https://api.perplexity.ai` (`/v1/agent`, `/v1/embeddings`) | [Perplexity Agent API](https://docs.perplexity.ai/docs/agent-api/overview) |
 | `cerebras` | `CEREBRAS_API_KEY` | `https://api.cerebras.ai/v1` | [Cerebras Chat API](https://inference-docs.cerebras.ai/api-reference/chat-completions) |
 | `deepinfra` | `DEEPINFRA_API_KEY` | `https://api.deepinfra.com/v1/openai` | [DeepInfra Chat Completions](https://docs.deepinfra.com/chat/overview) |
 | `siliconflow` | `SILICONFLOW_API_KEY` | `https://api.siliconflow.cn/v1` | [SiliconFlow Chat Completions](https://docs.siliconflow.cn/docs/api/chat-completions-post) |
@@ -150,7 +148,9 @@ provider module. Each module carries its typed options, safe raw body overlays, 
 and native resources:
 
 - **Alibaba**: `from_env()` loads `DASHSCOPE_API_KEY` (with `ALIBABA_API_KEY` fallback defaulting
-  to the international Singapore base) and optional `DASHSCOPE_BASE_URL` / `DASHSCOPE_NATIVE_BASE_URL`.
+  to DashScope international Singapore) and optional `DASHSCOPE_BASE_URL` /
+  `DASHSCOPE_NATIVE_BASE_URL`; callers can also configure workspace or explicit endpoints via
+  `AlibabaWorkspaceEndpoint::public_origin(...)` or `with_*_base_url` + `with_replay_domain(...)`.
   Chat options include `preserve_thinking`, alongside Responses, Messages, native embeddings, and
   Wan/HappyWan video jobs. [DashScope base URLs](https://www.alibabacloud.com/help/en/model-studio/base-url)
 - **Volcengine**: supports `VolcengineRegion::BytePlusSoutheast` alongside China Beijing ARK for
@@ -159,8 +159,9 @@ and native resources:
   bounded Responses, H3 image/video, music, speech, files, and voice lifecycle.
 - **Moonshot AI**: supports Kimi Chat Completions with reasoning effort mapping, MFJS schema
   normalization, Partial Mode, and Files lifecycle.
-- **DeepSeek, Groq, and xAI**: cover their verified Chat Completions, Responses, Messages
-  (DeepSeek), audio (Groq/xAI), image/video (xAI), and Files slices.
+- **DeepSeek, Groq, and xAI**: cover their verified Chat Completions, Responses (including xAI
+  hosted `web_search` and `x_search` tools), Messages (DeepSeek), audio (Groq/xAI), image/video
+  (xAI), and Files slices.
 
 Use `siumai-provider-cohere` for native Cohere v2 APIs. Enable `deepgram`, `deepgram-streaming`,
 `elevenlabs`, `elevenlabs-streaming`, or `all-audio` on `siumai-provider-audio` for native buffered

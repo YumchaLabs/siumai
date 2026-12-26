@@ -21,7 +21,7 @@ async fn example() -> Result<Option<String>, Box<dyn std::error::Error>> {
 configuration, Converse and InvokeModel share the `bedrock-runtime` transport, and Rerank uses a
 separate `bedrock-agent-runtime` transport. Construction, registration, and model lookup are
 synchronous and network-free.
-`language`, `language_with_family`, `embedding`, `embedding_with_dialect`, `image`, and `image_edit`
+`language`, `language_with_family`, `embedding`, and `embedding_with_dialect`
 accept model IDs, inference profiles, and ARNs. The `models` constants are dated examples. The
 caller selects the region, model, and profile.
 
@@ -78,8 +78,8 @@ intended model family.
 Claude beta opt-ins (`anthropic_beta`), Nova v1 `nova_top_k`, bounded model-specific fields,
 response field paths, and invocation metadata. Call options use the canonical `amazon-bedrock`
 namespace required by Siumai's configured model binding. Cache annotations use `bedrock` and the
-`converse` API mode. Use `with_provider_options_for` for guardrails, request metadata, additional
-model request fields, or an image negative prompt. The response returns requested model fields,
+`converse` API mode. Use `with_provider_options_for` for guardrails, request metadata, or additional
+model request fields. The response returns requested model fields,
 metrics, service tier, and performance configuration under `provider_metadata()["bedrock"]`. When
 AWS returns a trace, the `trace` entry identifies an opaque response content part with kind
 `bedrock-converse-trace`. Read its bounded payload with `OpaqueProviderItem::data()`. The item's
@@ -146,19 +146,12 @@ one call deadline, up to 32 pages. Use `BedrockRerankModel::rerank_page` and bin
   `search_document`. Embed v4 supports selectable output dimensions. If `embedding_types`
   is supplied, include `Float` for the portable embedding response. Supplementary encodings
   are available under `response.provider["bedrock"]["embeddings"]`.
-- **Historical image and image-edit codecs** retain `TEXT_IMAGE` generation and inpainting /
-  outpainting (`BedrockImageEditModel`) compatibility for Nova Canvas and Titan Image Generator.
-  Treat both codecs as historical as of September 30, 2026, when Nova Canvas reached end of life.
-  AWS lists Titan Image Generator v2 separately in its legacy lifecycle information.
-  `BedrockImageOptions` and `BedrockImageEditOptions` describe their historical wire settings. The
-  codecs remain available for compatible endpoints and offline fixtures. See the [Nova Canvas model card]
-  and [Titan Image Generator model card].
 
 Unrecognized embedding model IDs use the single-text Titan baseline, with `cohere.embed-*`
 selecting Cohere's text contract. For an application inference profile ARN that hides its backing
 model, call `BedrockProvider::embedding_with_dialect` with the corresponding
-`BedrockEmbeddingDialect`. This selects the wire codec locally. Unrecognized image model IDs
-use the `TEXT_IMAGE` baseline. Language model IDs use Converse with protocol defaults.
+`BedrockEmbeddingDialect`. This selects the wire codec locally. Language model IDs use Converse
+with protocol defaults.
 
 ## Support evidence
 
@@ -172,17 +165,16 @@ varies by model and region.
 | --- | --- | --- |
 | Language | Converse and ConverseStream | [Converse], [ConverseStream], [prompt caching], [structured outputs] |
 | Embedding | InvokeModel | [Titan Text Embeddings], [Cohere Embed v3], [Cohere Embed v4] |
-| Historical image & image-edit codecs | InvokeModel | [Nova Canvas], [Titan Image Generator] |
 | Rerank | Agent Runtime `POST /rerank` | [Rerank] |
 
 [Authentication], [SigV4], [regional endpoints], [EventStream], and [model cards] document
 cross-cutting wire and model behavior.
 
-The offline structured-output repair fixture exercises Bedrock with `siumai-runtime` in an
-independent test package. Run it from the workspace root with the configured Cargo target directory.
+The offline structured-output repair fixture exercises Bedrock with `siumai-runtime` through the
+`siumai` facade test target. Run it from the workspace root:
 
 ```sh
-cargo test --manifest-path siumai-provider-bedrock/tests/structured-repair/Cargo.toml --test structured_repair
+cargo nextest run -p siumai --no-default-features --features aws-bedrock,runtime,json-schema --test bedrock_structured_repair
 ```
 
 [Rerank]: https://docs.aws.amazon.com/bedrock/latest/APIReference/API_agent-runtime_Rerank.html
@@ -195,10 +187,6 @@ cargo test --manifest-path siumai-provider-bedrock/tests/structured-repair/Cargo
 [Titan Text Embeddings]: https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-embed-text.html
 [Cohere Embed v3]: https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v3.html
 [Cohere Embed v4]: https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-embed-v4.html
-[Nova Canvas]: https://docs.aws.amazon.com/nova/latest/userguide/image-gen-req-resp-structure.html
-[Titan Image Generator]: https://docs.aws.amazon.com/bedrock/latest/userguide/model-parameters-titan-image.html
-[Nova Canvas model card]: https://docs.aws.amazon.com/bedrock/latest/userguide/model-card-amazon-nova-canvas.html
-[Titan Image Generator model card]: https://docs.aws.amazon.com/es_es/bedrock/latest/userguide/model-card-amazon-titan-image-generator-g1-v2.html
 [Authentication]: https://docs.aws.amazon.com/bedrock/latest/userguide/api-keys.html
 [SigV4]: https://docs.aws.amazon.com/IAM/latest/UserGuide/reference_sigv-create-signed-request.html
 [regional endpoints]: https://docs.aws.amazon.com/general/latest/gr/bedrock.html

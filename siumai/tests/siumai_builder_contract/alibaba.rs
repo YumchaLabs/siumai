@@ -1,6 +1,7 @@
+use siumai::core::{ReplayDomain, ReplayDomainId};
 use siumai::providers::alibaba::{
     AlibabaCredential, AlibabaEmbeddingModel, AlibabaLanguageModel, AlibabaProvider,
-    AlibabaProviderBuilder,
+    AlibabaProviderBuilder, AlibabaWorkspaceEndpoint,
 };
 use siumai::{Model, ModelFamily, Siumai};
 
@@ -22,13 +23,17 @@ fn accepts_embedding_model(model: &AlibabaEmbeddingModel) {
 
 #[test]
 fn required_configuration_builds_one_multi_family_hub() -> Result<(), Box<dyn std::error::Error>> {
+    let workspace =
+        AlibabaWorkspaceEndpoint::public_origin("https://workspace-1.ap-southeast-1.maas.aliyuncs.com")?;
+    let replay_domain = ReplayDomain::custom(ReplayDomainId::new("test-alibaba-workspace")?);
     let hub = Siumai::builder()
         .alibaba()
         .credential(AlibabaCredential::api_key("test-api-key"))
         .configure_provider(|builder: AlibabaProviderBuilder| {
             builder
-                .with_legacy_singapore_language()
-                .with_legacy_singapore_embedding()
+                .with_language_workspace(&workspace)
+                .with_embedding_workspace(&workspace)
+                .with_replay_domain(replay_domain)
         })
         .build()?;
 
@@ -64,10 +69,20 @@ fn stages_and_provider_owned_errors_redact_alibaba_credentials() {
     let configuration = Siumai::builder().alibaba().api_key(CREDENTIAL_CANARY);
     assert!(!format!("{configuration:?}").contains(CREDENTIAL_CANARY));
 
+    let workspace = AlibabaWorkspaceEndpoint::public_origin(
+        "https://workspace-1.ap-southeast-1.maas.aliyuncs.com",
+    )
+    .unwrap();
+    let replay_domain = ReplayDomain::custom(ReplayDomainId::new("test-alibaba-workspace").unwrap());
+
     let hub = configuration
-        .configure_provider(|builder| builder.with_legacy_singapore_language())
+        .configure_provider(|builder| {
+            builder
+                .with_language_workspace(&workspace)
+                .with_replay_domain(replay_domain.clone())
+        })
         .build()
-        .expect("the provider-owned legacy endpoint is valid");
+        .expect("the workspace endpoint is valid");
     let client = hub
         .language("future-alibaba-canary-model")
         .expect("future model IDs use baseline construction");
@@ -77,7 +92,11 @@ fn stages_and_provider_owned_errors_redact_alibaba_credentials() {
     let error = Siumai::builder()
         .alibaba()
         .api_key(format!("{CREDENTIAL_CANARY}\n"))
-        .configure_provider(|builder| builder.with_legacy_singapore_language())
+        .configure_provider(|builder| {
+            builder
+                .with_language_workspace(&workspace)
+                .with_replay_domain(replay_domain)
+        })
         .build()
         .expect_err("the provider-owned credential validator must reject control characters");
     assert!(!error_diagnostics(&error).contains(CREDENTIAL_CANARY));

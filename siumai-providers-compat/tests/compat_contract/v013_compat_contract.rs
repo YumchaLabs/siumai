@@ -16,7 +16,7 @@ use siumai_providers_compat::{
     AzureCredential, AzureOpenAiProvider, AzureTokenProvider, BearerCredential, CerebrasProvider,
     CredentialRequest, CredentialSourceError, DeepInfraProvider, FireworksProvider,
     LmStudioProvider, MistralProvider, NvidiaProvider, OllamaProvider, OpenAiCompatibleProvider,
-    OpenRouterOptions, OpenRouterProvider, PerplexityAgentOptions, PerplexityApiMode,
+    OpenRouterOptions, OpenRouterProvider, PerplexityAgentOptions,
     PerplexityEmbeddingEncodingFormat, PerplexityEmbeddingOptions, PerplexityProvider,
     SiliconFlowProvider, TogetherProvider, VllmProvider,
 };
@@ -672,10 +672,8 @@ async fn perplexity_agent_default_buffered_stream_citations_tool_suppression_and
         .with_api_key("pplx-key")
         .build()
         .unwrap();
-    assert_eq!(provider.api_mode(), PerplexityApiMode::Agent);
 
     let preset_model = provider.language_model("fast").unwrap();
-    assert_eq!(preset_model.api_mode(), PerplexityApiMode::Agent);
     assert!(preset_model.supports_tool_suppression());
 
     let agent_options = PerplexityAgentOptions {

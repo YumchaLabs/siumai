@@ -173,7 +173,7 @@ jobs:
             echo "=== check siumai --no-default-features --features $feat ==="
             cargo check --locked -p siumai --no-default-features --features "$feat" --lib
           done
-          cargo check --locked -p siumai --no-default-features --features aws-bedrock --test facade_v2_contract
+          cargo check --locked -p siumai --no-default-features --features aws-bedrock --test facade_contract
 
       - name: Check minimal-feature examples
         run: python3 -B scripts/test-workspace.py examples
