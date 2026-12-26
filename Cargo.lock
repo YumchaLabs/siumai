@@ -1949,7 +1949,7 @@ checksum = "e3a9fe34e3e7a50316060351f37187a3f546bce95496156754b601a5fa71b76e"
 
 [[package]]
 name = "siumai"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "axum",
@@ -1979,7 +1979,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-compat-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2003,7 +2003,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-core"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2022,7 +2022,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-macros"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "proc-macro-crate",
  "proc-macro2",
@@ -2037,7 +2037,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-mcp"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2063,7 +2063,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-protocol-anthropic"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2077,7 +2077,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-protocol-gemini"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2090,7 +2090,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-protocol-openai"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "base64 0.23.1",
  "bytes",
@@ -2102,7 +2102,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-provider-anthropic"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "bytes",
@@ -2127,7 +2127,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-provider-audio"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2151,7 +2151,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-provider-bedrock"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2175,7 +2175,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-provider-cohere"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2197,7 +2197,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-provider-gemini"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2223,7 +2223,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-provider-openai"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2249,7 +2249,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-providers-compat"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
@@ -2274,7 +2274,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-registry"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "siumai-core",
@@ -2284,7 +2284,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-runtime"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2302,7 +2302,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-server"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-stream",
  "async-trait",
@@ -2325,7 +2325,7 @@ dependencies = [
 
 [[package]]
 name = "siumai-transport"
-version = "0.13.0"
+version = "0.14.0"
 dependencies = [
  "async-trait",
  "base64 0.23.1",
